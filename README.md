@@ -1,9 +1,7 @@
 # 在联想拯救者 Y700 无极上跑 macOS 27.3
 
 > [!CAUTION]
-> **必须先解锁 Bootloader（BL）才能安装。解锁会清空平板上的所有数据，请先备份。**
->
-> 在 Fastboot 模式下运行 `fastboot getvar unlocked`，只有看到 `unlocked: yes` 才能继续。未解锁、查不到结果或不确定时，请立即停止。
+> **安装前必须先解锁 Bootloader（BL）。解锁会清空平板上的所有数据，请先备份。**
 >
 > **不要强行刷写，也不要在系统仍有改动时回锁。平板一旦变砖，可能无法恢复。**
 
@@ -51,7 +49,7 @@ macOS 不刷进平板。电脑用数据线把启动镜像送进内存，macOS �
 准备一台电脑和一根能传数据的 USB 线。安装包里有编好的通用内核底座、GPL 组件和配套程序。Windows 和 macOS 电脑上都还没跑完整套真机安装流程。
 
 1. 备份安卓里的重要数据。
-2. 确认 Bootloader 已解锁，再在安卓里取得 root，给 `Shell` 授权。
+2. 平板需已解锁 Bootloader，并在安卓里取得 root，给 `Shell` 授权。
 3. 从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载 `wuji-macos-bundle-0.2.0.tar` 和 `SHA256SUMS`，按[安装说明](install/README.md)核对 SHA-256 后解压。
 4. 把 [AGENTS.md](AGENTS.md) 交给你用的 AI 助手照着走，或者自己按 [安装说明](install/README.md) 跑 `install/1-check.py` 到 `install/5-boot.py` 五条命令。
 
