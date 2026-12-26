@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:14:31 +0800
+Subject: [PATCH] AdrenoMetal: usage 0 reads back as every usage
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index ab8907fe09759cce07b543f64c5f7e7f8a2a62f9..a9b422fb8b13de76c384c446a2293214ac0707e2 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit ab8907fe09759cce07b543f64c5f7e7f8a2a62f9
++Subproject commit a9b422fb8b13de76c384c446a2293214ac0707e2

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:04:51 +0800
+Subject: [PATCH] runtime: 0102, the device tests know a pass may lack a named
+ attachment
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../0102-runtime-unused-attachments.patch     | 54 ++++++++++++++++++-
+ 1 file changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/bridge/patches/0102-runtime-unused-attachments.patch b/bridge/patches/0102-runtime-unused-attachments.patch
+index 487845fde396ca3558c618e92c56255f26499156..7ad64cc93c429bd1adfa10852e545270a74d821c 100644
+--- a/bridge/patches/0102-runtime-unused-attachments.patch
++++ b/bridge/patches/0102-runtime-unused-attachments.patch
+@@ -8,7 +8,7 @@ allows exactly that; it is enabled where the device lists it with its feature. A
+ attachment the pipeline does not name, and two different formats, stay refused.
+ 
+ diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+-index ae71f19..2a5a315 100644
++index ae71f19..df178fc 100644
+ --- a/crates/metal2vulkan-runtime/src/device.rs
+ +++ b/crates/metal2vulkan-runtime/src/device.rs
+ @@ -322,6 +322,9 @@ pub(crate) struct Core {
+@@ -55,6 +55,16 @@ index ae71f19..2a5a315 100644
+              fault,
+              indirect,
+              attachment_reads: capabilities.attachment_reads,
++@@ -1136,7 +1159,8 @@ impl Device {
++     }
++ 
++     /// No Metal counterpart: the device extensions enabled: the floor's first, then each of the
++-    /// consumer's ([`DeviceOptions::extensions`]) the device offers with its features.
+++    /// consumer's ([`DeviceOptions::extensions`]) the device offers with its features, then the
+++    /// ones `Device::new` takes by itself where the device offers them.
++     pub fn extensions(&self) -> &[CString] {
++         &self.shared.core.extensions
++     }
+ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+ index 338b5f9..e8e9dc7 100644
+ --- a/crates/metal2vulkan-runtime/src/render.rs
+@@ -118,3 +128,45 @@ index 338b5f9..e8e9dc7 100644
+ +        }
+ +    }
+ +}
++diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
++index 8922ed9..0ae0b9c 100644
++--- a/crates/metal2vulkan-runtime/src/tests/device.rs
+++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
++@@ -412,6 +412,9 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
++         if maintenance && offered {
++             expected.push(swapchain);
++         }
+++        if device.core().unused_attachments {
+++            expected.push(ash::ext::dynamic_rendering_unused_attachments::NAME);
+++        }
++         let enabled: Vec<&CStr> = device.extensions().iter().map(|n| n.as_c_str()).collect();
++         assert_eq!(enabled, expected, "{name}: the device's extensions");
++         println!("extensions: {name}: {enabled:?}");
++diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
++index 7a6f27d..741d516 100644
++--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
+++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
++@@ -1339,8 +1339,8 @@ pub(crate) mod on_device {
++     /// clears, loads and stores it while its draws, under Metal's default depth-stencil state,
++     /// neither test nor write it: a pass is one submission, three barriers (the attachment moves
++     /// from its shader-read home and back) and one pass. A pipeline state's depth format is the
++-    /// pass's: a state without one, or one drawn in a pass without a depth attachment, is the
++-    /// formats' gap.
+++    /// pass's: a state without one is the formats' gap, and so is one drawn in a pass without a
+++    /// depth attachment where the device lacks `VK_EXT_dynamic_rendering_unused_attachments`.
++     #[test]
++     fn every_device_clears_loads_and_stores_a_depth_attachment_its_draws_do_not_test() {
++         let Some(library) = examples() else {
++@@ -1446,7 +1446,11 @@ pub(crate) mod on_device {
++             draw(encoder.set_render_pipeline_state(&depth_state));
++             same(
++                 encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0),
++-                gap(DrawKind::AttachmentFormats),
+++                if device.core().unused_attachments {
+++                    Ok(())
+++                } else {
+++                    gap(DrawKind::AttachmentFormats)
+++                },
++                 "a depth format in a pass without a depth attachment",
++             );
++             encoder.end_encoding();

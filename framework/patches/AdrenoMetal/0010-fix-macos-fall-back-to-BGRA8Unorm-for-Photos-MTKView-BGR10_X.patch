@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hikkiflove <not-shown@invalid>
+Date: Sun, 20 Dec 2026 18:36:47 +0800
+Subject: [PATCH] fix(macos): fall back to BGRA8Unorm for Photos MTKView
+ BGR10_XR requests
+
+Limit the fallback to the macOS Photos executable and bundle. Forward
+only format 554 as 80 to the original setter without catching exceptions.
+Leave other clients, formats and device capabilities unchanged.
+
+Add a synthetic Objective-C++ test for process and signature guards,
+format forwarding and exception identity, including NDEBUG builds.
+
+(cherry picked from commit 342a0a62575bd7236b33b7cf5bcc10162c9fc428)
+---
+ NativeAdrenoMetalPlugin.mm       |  6 +++
+ PhotosViewFormat.h               | 46 ++++++++++++++++
+ tools/test-photos-view-format.mm | 90 ++++++++++++++++++++++++++++++++
+ 3 files changed, 142 insertions(+)
+ create mode 100644 PhotosViewFormat.h
+ create mode 100644 tools/test-photos-view-format.mm
+
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 23eb5b4ff4ab1ce458bd441070c660b24186d556..525c4404243c4aec8fbf844ce174b465719639e9 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -39,6 +39,9 @@
+ #include "PrimeShaders.h"
+ #endif
+ #include "ExceptionDiag.h"
++#if TARGET_OS_OSX
++#include "PhotosViewFormat.h"
++#endif
+ 
+ #if TARGET_OS_OSX
+ #include "IOGPUMetalDeviceShim.h"
+@@ -375,6 +378,9 @@ static id deviceForPort(unsigned port) {
+         if (tried) return device;
+         tried = true;
+         exceptiondiag::start(); // the throw site of an uncaught exception, for the kernel's THROW row (ExceptionDiag.h)
++#if TARGET_OS_OSX
++        photosview::start();
++#endif
+         // /private/var/ngpu/tu_debug, when present, holds TU_DEBUG for every Metal process (the boot argument tu-debug= comes after it).
+         if (FILE *flags = fopen("/private/var/ngpu/tu_debug", "r")) {
+             char line[128] = {};
+diff --git a/PhotosViewFormat.h b/PhotosViewFormat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0977572db49a402bb0ef7dc55aed6b0bfcabb23a
+--- /dev/null
++++ b/PhotosViewFormat.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: MIT
++// OPD2515 v0.3.0: Photos requests BGR10_XR on a view whose layer rejects it.
++#pragma once
++#import <Foundation/Foundation.h>
++#import <Metal/MTLPixelFormat.h>
++#import <objc/runtime.h>
++#include <atomic>
++
++namespace photosview {
++using Setter = void (*)(id, SEL, NSUInteger);
++static std::atomic<Setter> previous{nullptr};
++
++static void setFormat(id view, SEL cmd, NSUInteger value) {
++    // Pick the format before entering MTKView, so its view and layer see the same request.
++    if (value == MTLPixelFormatBGR10_XR) value = MTLPixelFormatBGRA8Unorm;
++    previous.load(std::memory_order_acquire)(view, cmd, value);
++}
++
++static bool target(const char *name, NSString *bundle) {
++    return name && !strcmp(name, "Photos") && [bundle isEqualToString:@"com.apple.Photos"];
++}
++
++// The plugin calls this once under the deviceForPort lock. Leave unrelated or
++// inherited setters alone, including an unexpected future signature.
++static bool install(Class cls) {
++    SEL sel = sel_registerName("setColorPixelFormat:");
++    Method m = cls ? class_getInstanceMethod(cls, sel) : nullptr;
++    if (!m || m == class_getInstanceMethod(class_getSuperclass(cls), sel) ||
++        method_getNumberOfArguments(m) != 3) return false;
++    char ret[16]={}, arg[16]={};
++    method_getReturnType(m, ret, sizeof(ret));
++    method_getArgumentType(m, 2, arg, sizeof(arg));
++    if (strcmp(ret, @encode(void)) || strcmp(arg, @encode(NSUInteger))) return false;
++    auto setter = reinterpret_cast<Setter>(method_getImplementation(m));
++    Setter none = nullptr;
++    if (!setter || setter == setFormat || !previous.compare_exchange_strong(none, setter)) return false;
++    method_setImplementation(m, reinterpret_cast<IMP>(setFormat));
++    return true;
++}
++
++static inline void start() {
++    const char *name = getprogname();
++    if (!name || strcmp(name, "Photos") || !target(name, NSBundle.mainBundle.bundleIdentifier)) return;
++    install(objc_lookUpClass("MTKView"));
++}
++} // namespace photosview
+diff --git a/tools/test-photos-view-format.mm b/tools/test-photos-view-format.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b1548386fdd24ba1a2d474325d8d8c4c7d72228
+--- /dev/null
++++ b/tools/test-photos-view-format.mm
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: MIT
++// macOS host test. Run from the repository root with:
++// xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined -framework Foundation tools/test-photos-view-format.mm -o photos_view_format_test
++#include "../PhotosViewFormat.h"
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++
++using namespace photosview;
++
++// Keep checks and their side effects when compiled with NDEBUG.
++#define CHECK(condition) do { \
++    if (!(condition)) { \
++        std::fprintf(stderr, "Check failed on line %d: %s\n", __LINE__, #condition); \
++        std::abort(); \
++    } \
++} while (0)
++
++static NSException *errorToThrow;
++static NSUInteger last;
++static unsigned calls;
++
++@interface MockView : NSObject
++- (void)setColorPixelFormat:(NSUInteger)format;
++@end
++
++@implementation MockView
++- (void)setColorPixelFormat:(NSUInteger)format {
++    CHECK(_cmd == @selector(setColorPixelFormat:));
++    last = format;
++    ++calls;
++    if (errorToThrow) @throw errorToThrow;
++}
++@end
++
++@interface Inherits : MockView
++@end
++@implementation Inherits
++@end
++
++@interface Incompatible : NSObject
++- (void)setColorPixelFormat:(float)format;
++@end
++@implementation Incompatible
++- (void)setColorPixelFormat:(float)format { (void)format; }
++@end
++
++static void check(MockView *view, NSUInteger value, NSUInteger expected) {
++    const auto before = calls;
++    bool caught = false;
++    @try {
++        [view setColorPixelFormat:value];
++    } @catch (NSException *exception) {
++        CHECK(exception == errorToThrow);
++        caught = true;
++    }
++    CHECK(bool(errorToThrow) == caught && calls == before + 1 && last == expected);
++}
++
++int main() {
++    @autoreleasepool {
++        static_assert(MTLPixelFormatBGR10_XR == 554 && MTLPixelFormatBGRA8Unorm == 80);
++        CHECK(target("Photos", @"com.apple.Photos"));
++        CHECK(!target(nullptr, @"com.apple.Photos"));
++        CHECK(!target("Photos", nil) && !target("Photos", @"test.app"));
++        for (const char *name : {"PhotosAgent", "PhotosUI", "photolibraryd", "WindowServer", "photos", "Weather", ""})
++            CHECK(!target(name, @"com.apple.Photos"));
++
++        start(); // The test executable must not install a hook.
++        CHECK(!previous.load());
++        CHECK(!install(Nil) && !install([NSObject class]));
++        CHECK(!install([Inherits class]) && !install([Incompatible class]));
++        MockView *view = [MockView new];
++        check(view, 554, 554);
++        CHECK(install([MockView class]));
++        CHECK(!install([MockView class]));
++
++        for (NSUInteger i = 0; i <= 65535; ++i) check(view, i, i == 554 ? 80 : i);
++        check(view, NSUIntegerMax, NSUIntegerMax);
++        check(view, 0x10000022aULL, 0x10000022aULL);
++
++        errorToThrow = [NSException exceptionWithName:@"CAMetalLayerInvalid" reason:@"test" userInfo:nil];
++        check(view, 554, 80);
++        check(view, 555, 555);
++        errorToThrow = [NSException exceptionWithName:NSInvalidArgumentException reason:@"test" userInfo:nil];
++        check(view, 115, 115);
++        CHECK(calls == 65542);
++        std::printf("PASS: %u calls, only 554 becomes 80, exceptions and guards preserved\n", calls);
++    }
++}

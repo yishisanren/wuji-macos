@@ -1,0 +1,655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 13:01:29 +0800
+Subject: [PATCH] Scaled display modes: the GPU resamples a frame of another
+ size
+
+A frame whose size is not the panel's was refused, so WindowServer's scaled
+modes went through the display driver's CPU copy. The kernel scanout_scale
+resamples such a BGRA frame to the panel: four taps an axis, Catmull-Rom when
+enlarging, a triangle as wide as the ratio when shrinking, edges held, alpha
+0xff. The taps are made once per size on the CPU (GpuScanoutScale.h).
+
+Without the kernel, a buffer or the encoder a scaled frame fails; it is never
+copied as it is. Frames of the panel's size go the same way as before.
+
+Each served frame leaves one mark in the kernel's trace: its height and the
+GPU's own time, apart from queueing and waking up.
+
+tests/scanout_scale_test.cpp runs the kernel on any CPU against a reference in
+doubles; bridge/scanout_host.mm runs it through the frontend on a Mac.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ GpuScanoutClient.h           |   7 +-
+ GpuScanoutPresenter.h        |  70 ++++++++++++---
+ GpuScanoutScale.h            |  48 +++++++++++
+ bridge/scanout_host.mm       |  50 ++++++++++-
+ shaders/scanout_convert.ll   | 138 ++++++++++++++++++++++++++++-
+ tests/scanout_scale_test.cpp | 162 +++++++++++++++++++++++++++++++++++
+ 6 files changed, 458 insertions(+), 17 deletions(-)
+ create mode 100644 GpuScanoutScale.h
+ create mode 100644 tests/scanout_scale_test.cpp
+
+diff --git a/GpuScanoutClient.h b/GpuScanoutClient.h
+index abfd69b325f74ef4ad84bedd35397278e8856f74..6d87e4a583ddea6594925e439c796d1fad638b78 100644
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -13,6 +13,8 @@
+ 
+ extern "C" void NBWaitInFlight(uint64_t beforeUs) __attribute__((weak_import));
+ extern "C" void NBTraceSwap(uint64_t offered,uint64_t copied,uint64_t completed,uint32_t sequence,uint32_t result) __attribute__((weak_import));
++// A mark in the kernel's trace, for whoever records it; without a recorder it returns at once. Exported by the system, in no public header.
++extern "C" int kdebug_trace(uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t d) __attribute__((weak_import));
+ 
+ namespace gpuscanout {
+ 
+@@ -99,12 +101,15 @@ public:
+             stats_->totalMs += stats_->lastMs;
+         }
+         stats_->lastResult = (int)r;
+-        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);
++        const bool scaled = swap.width != scanout_.width || swap.height != scanout_.height;
++        if (r == gpupresent::kOk && !scaled && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);
+         note(0x6731);   // the GPU copy returned
+         const uint64_t copiedUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+         NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, 0};
+         const int completed = transport_.call(transport_.context, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, 0);
+         if (NBTraceSwap) NBTraceSwap(offeredUs, copiedUs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000, (uint32_t)swap.sequence, (uint32_t)r);
++        // One mark a frame among SkyLight's: its height / 8 in the upper 12 bits, the GPU's own time in us below, 0 for a failed frame.
++        if (kdebug_trace) kdebug_trace(0x31cbfff0, swap.height / 8 << 20 | (presenter_->gpuUs() & 0xfffff), swap.sequence, (uint64_t)r, 0);
+         if (completed) {++stats_->failures; stats_->error = completed; return false;}
+         if (r == gpupresent::kOk) ++stats_->frames; else ++stats_->failures;
+         return true;
+diff --git a/GpuScanoutPresenter.h b/GpuScanoutPresenter.h
+index 8c64a98f17b038a09a24f2aec78c9404ca2bd071..054897e1f4147004e8d9a8e2b851b1aee0b7efd1 100644
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -6,7 +6,9 @@
+ // codes (NativeHalfCodes.h), so the bytes match its CPU path. A BGRA frame goes through the kernel scanout_opaque, which copies it with
+ // alpha 0xff, as the half-float conversion stores it: the display blends the scanout by its per-pixel alpha (SSPP SRC_FORMAT 0x237ff),
+ // and the compositor's framebuffer alpha is not opacity (translucent tinted blocks around Liquid Glass, i23c80d087); a device without
+-// the kernel blits it. No CPU touches a pixel; there is no staging copy and no software fallback here. Used through the public Metal API, on any device (the native frontend on the tablet, the Mac's device for the host check).
++// the kernel blits it. A BGRA frame of another size (a scaled display mode) is resampled by the kernel scanout_scale (GpuScanoutScale.h);
++// it has no second way: without the kernel it fails and the display driver draws it.
++// No CPU touches a pixel; there is no staging copy and no software fallback here. Used through the public Metal API, on any device (the native frontend on the tablet, the Mac's device for the host check).
+ #pragma once
+ #import <Metal/Metal.h>
+ #include <unistd.h>
+@@ -15,6 +17,7 @@
+ #include <atomic>
+ #include "../GopFramebuffer/NativeGOPWire.h"
+ #include "../GopFramebuffer/NativeHalfCodes.h"
++#include "GpuScanoutScale.h"
+ 
+ // The conversion kernel's AIR and the frontend's loader for bare AIR (both in the plugin; weak, so a device without them only blits).
+ extern "C" const void *nmb_scanout_convert_air(size_t *length) __attribute__((weak_import));
+@@ -53,13 +56,14 @@ public:
+     bool ready() const { return target_ != nil; }
+     // One frame: encodes the GPU copy, commits, waits for the GPU. Rows are copied as whole rows of width*4 bytes.
+     Result present(const Frame &frame) {
++        gpuUs_ = 0;
+         if (!ready()) return kBadScanout;
+         if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) return convert(frame);
+         if (frame.format != NGP_BGRX8888) return kBadFrame;
++        if (frame.width != scanout_.width || frame.height != scanout_.height) return scale(frame);
+         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
+         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
+-            frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||
+-            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
++            frame.stride < row || (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
+         const uint32_t rows = gHalfRows.load(std::memory_order_relaxed) ? frame.height / 2 : frame.height;
+         id<MTLBuffer> source = sourceFor(frame);
+         if (!source) return kNoResource;
+@@ -74,9 +78,7 @@ public:
+             [encoder setBytes:params length:sizeof params atIndex:3];
+             [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+             [encoder endEncoding];
+-            [commands commit];
+-            [commands waitUntilCompleted];
+-            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++            return finish(commands);
+         }
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+         id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+@@ -102,9 +104,7 @@ public:
+             }
+         }
+         [blit endEncoding];
+-        [commands commit];
+-        [commands waitUntilCompleted];
+-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        return finish(commands);
+     }
+     // A half-float frame: one thread per pixel, 16 x 8 threads a group (the kernel skips threads past the edges).
+     Result convert(const Frame &frame) {
+@@ -128,12 +128,54 @@ public:
+         [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1)
+                 threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+         [encoder endEncoding];
++        return finish(commands);
++    }
++    // A frame of another size: every scanout pixel from sixteen source pixels, weighted by the tables of GpuScanoutScale.h.
++    Result scale(const Frame &frame) {
++        const size_t page = (size_t)getpagesize();
++        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || (frame.bytes & (page - 1)) || (scanout_.stride & 3) ||
++            !scanout_scale::rowsFit(frame.width, frame.height, frame.stride, frame.bytes) ||
++            !scanout_scale::ratioFits(frame.width, scanout_.width) || !scanout_scale::ratioFits(frame.height, scanout_.height)) return kBadFrame;
++        if (!pipeline(scale_, scaleFailed_, @"scanout_scale")) return kNoResource;
++        if (!taps_ || tapsWidth_ != frame.width || tapsHeight_ != frame.height) {
++            id<MTLBuffer> taps = [device_ newBufferWithLength:((size_t)scanout_.width + scanout_.height) * sizeof(scanout_scale::Taps)
++                                                      options:MTLResourceStorageModeShared];
++            if (!taps) return kNoResource;
++            scanout_scale::Taps *out = (scanout_scale::Taps *)taps.contents;
++            scanout_scale::fill(out, frame.width, scanout_.width);
++            scanout_scale::fill(out + scanout_.width, frame.height, scanout_.height);
++            taps_ = taps;
++            tapsWidth_ = frame.width;
++            tapsHeight_ = frame.height;
++        }
++        id<MTLBuffer> source = sourceFor(frame);
++        if (!source) return kNoResource;
++        id<MTLCommandBuffer> commands = [queue_ commandBuffer];
++        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
++        if (!encoder) return kNoResource;
++        const uint32_t params[4] = {scanout_.width, scanout_.height, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};
++        [encoder setComputePipelineState:scale_];
++        [encoder setBuffer:source offset:0 atIndex:0];
++        [encoder setBuffer:target_ offset:0 atIndex:1];
++        [encoder setBuffer:taps_ offset:0 atIndex:2];
++        [encoder setBytes:params length:sizeof params atIndex:3];
++        [encoder dispatchThreadgroups:MTLSizeMake((scanout_.width + 15) / 16, (scanout_.height + 7) / 8, 1)
++                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        [encoder endEncoding];
++        return finish(commands);
++    }
++    // The GPU's own time for the last frame, without the queue and the wake-up of this thread; 0 when it did not finish one.
++    uint32_t gpuUs() const {return gpuUs_;}
++    // Commits and waits without a limit: a frame given up while the GPU may still write it would let the CPU draw over the same memory.
++    Result finish(id<MTLCommandBuffer> commands) {
+         [commands commit];
+         [commands waitUntilCompleted];
+-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        if (commands.status != MTLCommandBufferStatusCompleted) return kGpuFailed;
++        gpuUs_ = (uint32_t)((commands.GPUEndTime - commands.GPUStartTime) * 1e6);
++        return kOk;
+     }
+     // A kernel of the scanout library, made once; a failure is not retried (every later half-float frame then goes back to the display
+-    // driver's own path, every BGRA frame to the blit).
++    // driver's own path, every BGRA frame to the blit, a scaled one to the display driver as well).
+     bool pipeline(__strong id<MTLComputePipelineState> &state, bool &failed, NSString *name) {
+         if (state || failed) return state != nil;
+         failed = true;
+@@ -187,8 +229,10 @@ private:
+     Scanout scanout_;
+     id<MTLCommandQueue> queue_;
+     id<MTLBuffer> target_;
+-    id<MTLComputePipelineState> convert_ = nil, opaque_ = nil;
+-    bool convertFailed_ = false, opaqueFailed_ = false;
++    id<MTLComputePipelineState> convert_ = nil, opaque_ = nil, scale_ = nil;
++    bool convertFailed_ = false, opaqueFailed_ = false, scaleFailed_ = false;
++    id<MTLBuffer> taps_ = nil;
++    uint32_t tapsWidth_ = 0, tapsHeight_ = 0, gpuUs_ = 0;
+     id<MTLBuffer> tables_[2] = {nil, nil};
+     Source sources_[kSources] = {};
+     uint64_t uses_ = 0;
+diff --git a/GpuScanoutScale.h b/GpuScanoutScale.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e2c32627bd074b398243ef5d26a7c8a61fa97d4
+--- /dev/null
++++ b/GpuScanoutScale.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: MIT
++// A scaled display mode: a frame of another size than the scanout is resampled to it by the kernel scanout_scale (shaders/scanout_convert.ll).
++// Pixel d of an axis samples the source at (d + 0.5) * from / to - 0.5 with four taps: Catmull-Rom when enlarging, a triangle as wide as
++// the ratio when shrinking (a narrower one would skip source pixels). The taps are made here, once per source size, one entry a column and
++// one a row; a tap past the edge counts for the edge pixel, so the kernel needs no test and never reads outside the source. No Metal here:
++// a host check runs it as it is.
++#pragma once
++#include <math.h>
++#include <stddef.h>
++#include <stdint.h>
++
++namespace scanout_scale {
++
++struct Taps {float weight[4]; uint32_t first, unused[3];};
++static_assert(sizeof(Taps) == 32, "the kernel reads this layout");
++
++// Four taps reach a ratio of 2, and need four source pixels.
++inline bool ratioFits(uint32_t from, uint32_t to) {return from >= 4 && from <= (uint64_t)to * 2;}
++
++// The rows are whole words and the last one ends inside the pages.
++inline bool rowsFit(uint32_t width, uint32_t height, size_t stride, size_t bytes) {
++    const size_t row = (size_t)width * 4;
++    return width && height && stride >= row && !(stride & 3) && bytes >= row && height - 1 <= (bytes - row) / stride;
++}
++
++inline void fill(Taps *out, uint32_t from, uint32_t to) {
++    const double ratio = (double)from / to;
++    for (uint32_t d = 0; d < to; ++d) {
++        const double centre = (d + 0.5) * ratio - 0.5;
++        const int64_t first = (int64_t)(ratio > 1 ? floor(centre - ratio) + 1 : floor(centre) - 1), last = (int64_t)from - 1;
++        const int64_t base = first < 0 ? 0 : first > last - 3 ? last - 3 : first;
++        double weight[4] = {}, sum = 0;
++        for (int64_t s = first; s < first + 4; ++s) {
++            const double x = fabs((double)s - centre);
++            const double w = ratio > 1 ? fmax(0, 1 - x / ratio)
++                           : x < 1     ? (1.5 * x - 2.5) * x * x + 1
++                           : x < 2     ? ((2.5 - 0.5 * x) * x - 4) * x + 2
++                                       : 0;
++            weight[(s < 0 ? 0 : s > last ? last : s) - base] += w;
++            sum += w;
++        }
++        for (unsigned i = 0; i < 4; ++i) out[d].weight[i] = (float)(weight[i] / sum);
++        out[d].first = (uint32_t)base;
++        out[d].unused[0] = out[d].unused[1] = out[d].unused[2] = 0;
++    }
++}
++
++}  // namespace scanout_scale
+diff --git a/bridge/scanout_host.mm b/bridge/scanout_host.mm
+index 69703b5f16317abbb81530df42f00925651d5d05..540bb7b32d25bd7e8da0b783c818c89f61fb6bd3 100644
+--- a/bridge/scanout_host.mm
++++ b/bridge/scanout_host.mm
+@@ -1,13 +1,15 @@
+ // SPDX-License-Identifier: MIT
+ // Host check of the GPU scanout (GpuScanoutPresenter.h): a half-float frame converted by the compute kernel stores exactly the bytes of the
+ // display driver's table (NativeHalfCodes.h), for linear and encoded frames, with padded rows on both sides; a BGRA frame is copied with
+-// its alpha opaque.
++// its alpha opaque; a frame of another size is resampled as tests/scanout_scale_test.cpp checked the taps; a frame that cannot be shown is
++// refused with the scanout untouched.
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <initializer_list>
++#include <vector>
+ #include "../NativeBridgeMetalFrontend.h"
+ #include "../GpuScanoutPresenter.h"
+ 
+@@ -19,6 +21,47 @@ static void *pages(size_t bytes) {
+     return posix_memalign(&p, (size_t)getpagesize(), bytes) ? nullptr : p;
+ }
+ 
++// A frame of another size against the same taps in doubles; flat colours must come out as they are.
++static int scaled(id<MTLDevice> device, uint32_t sw, uint32_t sh, bool flat) {
++    const uint32_t width = 400, height = 640;
++    const size_t page = (size_t)getpagesize(), outStride = width * 4 + 64, outBytes = (outStride * height + page - 1) & ~(page - 1);
++    const size_t inStride = sw * 4 + 32, inBytes = (inStride * sh + page - 1) & ~(page - 1);
++    uint8_t *out = (uint8_t *)pages(outBytes), *in = (uint8_t *)pages(inBytes);
++    if (!out || !in) return 1;
++    for (size_t i = 0; i < inBytes / 4; ++i) ((uint32_t *)in)[i] = flat ? 0x12ff8001u : i % 3 ? (uint32_t)random() * 2 : i & 1 ? 0 : 0xffffffffu;
++    memset(out, 0x5a, outBytes);
++    gpupresent::Presenter presenter(device, {out, outBytes, outStride, width, height});
++    const gpupresent::Frame good = {in, inBytes, inStride, sw, sh, 1, NGP_BGRX8888};
++    // Refused, nothing written: rows past the pages, a pitch that is no whole word or shorter than a row, more than twice the scanout.
++    gpupresent::Frame bad[] = {good, good, good, good};
++    bad[0].bytes = inBytes - page; bad[1].stride = inStride + 2; bad[2].stride = sw * 4 - 4; bad[3].width = 2 * width + 1; bad[3].height = 8; bad[3].stride = 2 * width * 4 + 4;
++    for (const gpupresent::Frame &frame : bad) if (presenter.present(frame) != gpupresent::kBadFrame) {std::printf("FAIL a bad frame of %ux%u is taken\n", sw, sh); return 1;}
++    for (size_t b = 0; b < outBytes; ++b) if (out[b] != 0x5a) {std::printf("FAIL a refused frame was written\n"); return 1;}
++    const gpupresent::Result r = presenter.present(good);
++    if (r != gpupresent::kOk) {std::printf("FAIL scaled %ux%u: result %d\n", sw, sh, (int)r); return 1;}
++    std::vector<scanout_scale::Taps> across(width), down(height);
++    scanout_scale::fill(across.data(), sw, width);
++    scanout_scale::fill(down.data(), sh, height);
++    uint64_t wrong = 0;
++    for (uint32_t y = 0; y < height; ++y) {
++        for (uint32_t x = 0; x < width; ++x) for (unsigned c = 0; c < 4; ++c) {
++            double sum = 0;
++            for (unsigned j = 0; j < 4; ++j) for (unsigned i = 0; i < 4; ++i)
++                sum += (double)down[y].weight[j] * across[x].weight[i] * in[(down[y].first + j) * inStride + (across[x].first + i) * 4 + c];
++            // The nearest code; either of two when the value lies between them, for the kernel sums floats.
++            const double want = c == 3 ? 255 : fmin(fmax(sum, 0), 255);
++            const int is = out[y * outStride + x * 4 + c];
++            if (fabs(is - want) > (flat || c == 3 ? 0.01 : 0.501) && wrong++ < 4) std::printf("  scaled %ux%u (%u,%u) channel %u: %d want %.3f\n", sw, sh, x, y, c, is, want);
++        }
++        for (size_t b = width * 4; b < outStride; ++b) if (out[y * outStride + b] != 0x5a && wrong++ < 4) std::printf("  scaled: padding written\n");
++    }
++    const bool ok = !wrong && presenter.gpuUs();
++    std::printf("%s scaled %ux%u -> %ux%u%s: GPU %u us, %llu wrong\n", ok ? "ok" : "FAIL", sw, sh, width, height, flat ? " flat" : "", presenter.gpuUs(),
++                (unsigned long long)wrong);
++    free(in); free(out);
++    return !ok;
++}
++
+ int main(int argc, char **argv) {
+     @autoreleasepool {
+         if (argc < 3) return 2;
+@@ -71,8 +114,11 @@ int main(int argc, char **argv) {
+         }
+         if (bgraWrong) {std::printf("FAIL BGRA copy: %llu wrong\n", (unsigned long long)bgraWrong); ++failed;}
+         if (presenter.present({in, inBytes, inStride, width, height, 0, 77}) != gpupresent::kBadFrame) {std::printf("FAIL unknown format taken\n"); ++failed;}
++        const uint32_t sizes[][2] = {{320, 512}, {360, 576}, {450, 720}, {525, 840}, {160, 256}};
++        for (const auto &size : sizes) for (bool flat : {false, true}) failed += scaled(device, size[0], size[1], flat);
+         if (failed) return 1;
+-        std::printf("PASS: half-float frames convert to the display driver's bytes on the GPU (linear and encoded), BGRA copies opaque, unknown formats refused\n");
++        std::printf("PASS: half-float frames convert to the display driver's bytes on the GPU (linear and encoded), BGRA copies opaque, unknown formats refused, "
++                    "scaled frames match their taps\n");
+     }
+     return 0;
+ }
+diff --git a/shaders/scanout_convert.ll b/shaders/scanout_convert.ll
+index 010993bff85a0d17d68b29bb35ecc223be49d9f3..f3795254173ef10a0ebc26d12ed708739125f566 100644
+--- a/shaders/scanout_convert.ll
++++ b/shaders/scanout_convert.ll
+@@ -106,10 +106,143 @@ done:
+   ret void
+ }
+ 
++; scanout_scale: BGRA rows of another size resampled to the scanout's rows, alpha 0xff (a scaled display mode; GpuScanoutScale.h makes the
++; taps). Sixteen pixels a thread, four in each of four rows, weighted as signed floats and packed with saturation. The channels keep their
++; places from the source word to the scanout's, so none is named.
++;   struct Taps {float4 weight; uint first, unused[3];};
++;   static float4 scale_row(device const packed_uint4 *row, float4 w);   // the four pixels' weighted sum
++;   kernel void scanout_scale(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
++;                             device const uint *taps [[buffer(2)]], constant uint4 &p [[buffer(3)]],
++;                             uint2 gid [[thread_position_in_grid]])
++; p: scanout width and height, source row pitch in words, scanout row pitch in words. taps: one entry a column, then one a row.
++define internal <4 x float> @scale_row(ptr addrspace(1) noundef readonly %row, <4 x float> noundef %w) unnamed_addr #0 {
++  %texels = load <4 x i32>, ptr addrspace(1) %row, align 4
++  %t0 = extractelement <4 x i32> %texels, i64 0
++  %c0 = call <4 x float> @air.unpack.unorm4x8.v4f32(i32 %t0)
++  %e0 = extractelement <4 x float> %w, i64 0
++  %b0 = insertelement <4 x float> poison, float %e0, i64 0
++  %f0 = shufflevector <4 x float> %b0, <4 x float> poison, <4 x i32> zeroinitializer
++  %m0 = fmul fast <4 x float> %c0, %f0
++  %t1 = extractelement <4 x i32> %texels, i64 1
++  %c1 = call <4 x float> @air.unpack.unorm4x8.v4f32(i32 %t1)
++  %e1 = extractelement <4 x float> %w, i64 1
++  %b1 = insertelement <4 x float> poison, float %e1, i64 0
++  %f1 = shufflevector <4 x float> %b1, <4 x float> poison, <4 x i32> zeroinitializer
++  %m1 = fmul fast <4 x float> %c1, %f1
++  %t2 = extractelement <4 x i32> %texels, i64 2
++  %c2 = call <4 x float> @air.unpack.unorm4x8.v4f32(i32 %t2)
++  %e2 = extractelement <4 x float> %w, i64 2
++  %b2 = insertelement <4 x float> poison, float %e2, i64 0
++  %f2 = shufflevector <4 x float> %b2, <4 x float> poison, <4 x i32> zeroinitializer
++  %m2 = fmul fast <4 x float> %c2, %f2
++  %t3 = extractelement <4 x i32> %texels, i64 3
++  %c3 = call <4 x float> @air.unpack.unorm4x8.v4f32(i32 %t3)
++  %e3 = extractelement <4 x float> %w, i64 3
++  %b3 = insertelement <4 x float> poison, float %e3, i64 0
++  %f3 = shufflevector <4 x float> %b3, <4 x float> poison, <4 x i32> zeroinitializer
++  %m3 = fmul fast <4 x float> %c3, %f3
++  %a1 = fadd fast <4 x float> %m0, %m1
++  %a2 = fadd fast <4 x float> %a1, %m2
++  %a3 = fadd fast <4 x float> %a2, %m3
++  ret <4 x float> %a3
++}
++
++define void @scanout_scale(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(1) noundef readonly "air-buffer-no-alias" %taps, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
++entry:
++  %w = load i32, ptr addrspace(2) %p, align 16
++  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
++  %h = load i32, ptr addrspace(2) %ph, align 4
++  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
++  %ss = load i32, ptr addrspace(2) %pss, align 8
++  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
++  %ds = load i32, ptr addrspace(2) %pds, align 4
++  %x = extractelement <2 x i32> %gid, i64 0
++  %y = extractelement <2 x i32> %gid, i64 1
++  %inx = icmp ult i32 %x, %w
++  %iny = icmp ult i32 %y, %h
++  %in = and i1 %inx, %iny
++  br i1 %in, label %body, label %done
++
++body:
++  %x64 = zext i32 %x to i64
++  %y64 = zext i32 %y to i64
++  %w64 = zext i32 %w to i64
++  %ss64 = zext i32 %ss to i64
++  %column = shl i64 %x64, 3
++  %below = add i64 %w64, %y64
++  %line = shl i64 %below, 3
++  %cp = getelementptr inbounds i32, ptr addrspace(1) %taps, i64 %column
++  %cw = load <4 x i32>, ptr addrspace(1) %cp, align 16
++  %wx = bitcast <4 x i32> %cw to <4 x float>
++  %cf = getelementptr inbounds i32, ptr addrspace(1) %cp, i64 4
++  %left32 = load i32, ptr addrspace(1) %cf, align 16
++  %left = zext i32 %left32 to i64
++  %lp = getelementptr inbounds i32, ptr addrspace(1) %taps, i64 %line
++  %lw = load <4 x i32>, ptr addrspace(1) %lp, align 16
++  %wy = bitcast <4 x i32> %lw to <4 x float>
++  %lf = getelementptr inbounds i32, ptr addrspace(1) %lp, i64 4
++  %top32 = load i32, ptr addrspace(1) %lf, align 16
++  %top = zext i32 %top32 to i64
++  %y0 = add i64 %top, 0
++  %o0 = mul i64 %y0, %ss64
++  %i0 = add i64 %o0, %left
++  %s0 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i0
++  %r0 = call <4 x float> @scale_row(ptr addrspace(1) %s0, <4 x float> %wx)
++  %e0 = extractelement <4 x float> %wy, i64 0
++  %b0 = insertelement <4 x float> poison, float %e0, i64 0
++  %f0 = shufflevector <4 x float> %b0, <4 x float> poison, <4 x i32> zeroinitializer
++  %m0 = fmul fast <4 x float> %r0, %f0
++  %y1 = add i64 %top, 1
++  %o1 = mul i64 %y1, %ss64
++  %i1 = add i64 %o1, %left
++  %s1 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i1
++  %r1 = call <4 x float> @scale_row(ptr addrspace(1) %s1, <4 x float> %wx)
++  %e1 = extractelement <4 x float> %wy, i64 1
++  %b1 = insertelement <4 x float> poison, float %e1, i64 0
++  %f1 = shufflevector <4 x float> %b1, <4 x float> poison, <4 x i32> zeroinitializer
++  %m1 = fmul fast <4 x float> %r1, %f1
++  %y2 = add i64 %top, 2
++  %o2 = mul i64 %y2, %ss64
++  %i2 = add i64 %o2, %left
++  %s2 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i2
++  %r2 = call <4 x float> @scale_row(ptr addrspace(1) %s2, <4 x float> %wx)
++  %e2 = extractelement <4 x float> %wy, i64 2
++  %b2 = insertelement <4 x float> poison, float %e2, i64 0
++  %f2 = shufflevector <4 x float> %b2, <4 x float> poison, <4 x i32> zeroinitializer
++  %m2 = fmul fast <4 x float> %r2, %f2
++  %y3 = add i64 %top, 3
++  %o3 = mul i64 %y3, %ss64
++  %i3 = add i64 %o3, %left
++  %s3 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i3
++  %r3 = call <4 x float> @scale_row(ptr addrspace(1) %s3, <4 x float> %wx)
++  %e3 = extractelement <4 x float> %wy, i64 3
++  %b3 = insertelement <4 x float> poison, float %e3, i64 0
++  %f3 = shufflevector <4 x float> %b3, <4 x float> poison, <4 x i32> zeroinitializer
++  %m3 = fmul fast <4 x float> %r3, %f3
++  %a1 = fadd fast <4 x float> %m0, %m1
++  %a2 = fadd fast <4 x float> %a1, %m2
++  %a3 = fadd fast <4 x float> %a2, %m3
++  %opaque = insertelement <4 x float> %a3, float 1.0, i64 3
++  %px = call i32 @air.pack.unorm4x8.v4f32(<4 x float> %opaque)
++  %ds64 = zext i32 %ds to i64
++  %drow = mul i64 %y64, %ds64
++  %di = add i64 %drow, %x64
++  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di
++  store i32 %px, ptr addrspace(1) %dp, align 4
++  br label %done
++
++done:
++  ret void
++}
++
++declare <4 x float> @air.unpack.unorm4x8.v4f32(i32) local_unnamed_addr #1
++declare i32 @air.pack.unorm4x8.v4f32(<4 x float>) local_unnamed_addr #1
++
+ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
++attributes #1 = { mustprogress nocallback nofree nosync nounwind willreturn memory(none) }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+-!air.kernel = !{!9, !22}
++!air.kernel = !{!9, !22, !26}
+ !air.compile_options = !{!17, !18}
+ !llvm.ident = !{!19}
+ !air.version = !{!20}
+@@ -141,3 +274,6 @@ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "fram
+ !23 = !{!12, !13, !25, !24}
+ !24 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+ !25 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p"}
++!26 = !{ptr @scanout_scale, !10, !27}
++!27 = !{!12, !13, !28, !15, !16}
++!28 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"taps"}
+diff --git a/tests/scanout_scale_test.cpp b/tests/scanout_scale_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c31c414308bdf3abf1fcba015f94a51f749bdf8f
+--- /dev/null
++++ b/tests/scanout_scale_test.cpp
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: MIT
++// Host check of the scaled scanout without Metal or a GPU: the kernel scanout_scale (shaders/scanout_convert.ll), compiled for this CPU, runs
++// over the taps of GpuScanoutScale.h and is compared with a reference in doubles written the other way round (every source pixel, its own
++// weight, its index clamped). Pages without access lie right before and behind each buffer, so a read or write outside stops the run.
++//   sed -e '/^target /d' shaders/scanout_convert.ll > kernel.ll
++//   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-override-module tests/scanout_scale_test.cpp kernel.ll -o test && ./test
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <vector>
++#include "../GpuScanoutScale.h"
++
++typedef float float4 __attribute__((vector_size(16)));
++typedef uint32_t uint2 __attribute__((vector_size(8)));
++void kernel(const uint32_t *src, uint32_t *dst, const void *taps, const uint32_t *p, uint2 gid) __asm__("scanout_scale");
++float4 unpack(uint32_t v) __asm__("air.unpack.unorm4x8.v4f32");
++float4 unpack(uint32_t v) {return float4{(float)(v & 255), (float)(v >> 8 & 255), (float)(v >> 16 & 255), (float)(v >> 24)} / 255.0f;}
++uint32_t pack(float4 v) __asm__("air.pack.unorm4x8.v4f32");
++uint32_t pack(float4 v) {
++    uint32_t out = 0;
++    for (int i = 0; i < 4; ++i) out |= (uint32_t)nearbyintf(fminf(fmaxf(v[i], 0), 1) * 255) << (8 * i);
++    return out;
++}
++
++// Memory whose last byte (atEnd) or first byte touches a page without access.
++struct Guarded {
++    uint8_t *map, *data;
++    size_t whole;
++    Guarded(size_t bytes, bool atEnd) {
++        const size_t page = (size_t)getpagesize(), body = (bytes + page - 1) / page * page;
++        whole = body + 2 * page;
++        map = (uint8_t *)mmap(nullptr, whole, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        if (map == MAP_FAILED || mprotect(map + page, body, PROT_READ | PROT_WRITE)) abort();
++        data = map + page + (atEnd ? body - bytes : 0);
++    }
++    ~Guarded() {munmap(map, whole);}
++    uint32_t *words() {return (uint32_t *)data;}
++};
++
++// The filter at distance x: Catmull-Rom (Keys, a = -1/2), or a triangle of half width r.
++static double weight(double x, double r) {
++    x = fabs(x);
++    if (r > 1) return x < r ? r - x : 0;
++    if (x >= 2) return 0;
++    return x >= 1 ? -0.5 * (x - 1) * (x - 2) * (x - 2) : (1 - x) * (1 + x - 1.5 * x * x);
++}
++struct Axis {std::vector<int> at; std::vector<double> w;};
++static Axis axis(int from, int to, int d) {
++    Axis a;
++    const double r = (double)from / to, c = (d + 0.5) * r - 0.5;
++    double sum = 0;
++    for (int s = (int)floor(c) - 4; s <= (int)c + 5; ++s) {
++        const double w = weight(s - c, r);
++        if (w == 0) continue;
++        a.at.push_back(s < 0 ? 0 : s >= from ? from - 1 : s);
++        a.w.push_back(w);
++        sum += w;
++    }
++    for (double &w : a.w) w /= sum;
++    return a;
++}
++
++typedef uint32_t (*Pattern)(int x, int y, int w, int h);
++static uint32_t gFlat;
++static uint32_t flat(int, int, int, int) {return gFlat;}
++static uint32_t columns(int x, int, int, int) {return x & 1 ? 0x00ffffffu : 0x80000000u;}
++static uint32_t rows(int, int y, int, int) {return y & 1 ? 0x00ffffffu : 0x80000000u;}
++static uint32_t squares(int x, int y, int, int) {return (x ^ y) & 1 ? 0x00ffffffu : 0x80000000u;}
++static uint32_t lines(int x, int y, int w, int h) {return x == w / 3 || y == h / 3 || x == y ? 0x00000000u : 0x00f0f8ffu;}
++static uint32_t corners(int x, int y, int w, int h) {
++    return (x == 0 && y == 0 ? 0xffu : 0) | (x == w - 1 && y == 0 ? 0xff00u : 0) | (x == 0 && y == h - 1 ? 0xff0000u : 0) |
++           (x == w - 1 && y == h - 1 ? 0xffffffu : 0);
++}
++static uint32_t noise(int x, int y, int, int) {
++    uint32_t v = (uint32_t)x * 0x9e3779b1u ^ (uint32_t)y * 0x85ebca77u;
++    v ^= v >> 15; v *= 0x2c1b3c6du;
++    return v ^ v >> 13;
++}
++
++static int failed = 0;
++// One frame; srcPad and dstPad are bytes behind each row, atEnd puts the buffers' ends (else their beginnings) against the guards.
++static void run(int sw, int sh, int dw, int dh, const char *name, Pattern pattern, size_t srcPad, size_t dstPad, bool atEnd, bool exact) {
++    const size_t srcStride = (size_t)sw * 4 + srcPad, dstStride = (size_t)dw * 4 + dstPad;
++    // A frame that ends with its last pixel, not with its last row's padding.
++    const size_t srcBytes = srcStride * (sh - 1) + (size_t)sw * 4, dstBytes = dstStride * (dh - 1) + (size_t)dw * 4;
++    if (!scanout_scale::ratioFits(sw, dw) || !scanout_scale::ratioFits(sh, dh) || !scanout_scale::rowsFit(sw, sh, srcStride, srcBytes) ||
++        scanout_scale::rowsFit(sw, sh, srcStride, srcBytes - 4)) {
++        printf("FAIL %s %dx%d -> %dx%d: the size checks\n", name, sw, sh, dw, dh); ++failed; return;
++    }
++    Guarded src(srcBytes, atEnd), dst(dstBytes, atEnd), taps((size_t)(dw + dh) * sizeof(scanout_scale::Taps), atEnd);
++    memset(src.data, 0xee, srcBytes);
++    memset(dst.data, 0x5a, dstBytes);
++    for (int y = 0; y < sh; ++y) for (int x = 0; x < sw; ++x) src.words()[y * (srcStride / 4) + x] = pattern(x, y, sw, sh);
++    scanout_scale::Taps *t = (scanout_scale::Taps *)taps.data;
++    scanout_scale::fill(t, sw, dw);
++    scanout_scale::fill(t + dw, sh, dh);
++    alignas(16) const uint32_t p[4] = {(uint32_t)dw, (uint32_t)dh, (uint32_t)(srcStride / 4), (uint32_t)(dstStride / 4)};
++    // Whole groups of 16 x 8 threads, as the presenter dispatches them: the ones past the edges must do nothing.
++    for (uint32_t y = 0; y < (uint32_t)(dh + 7) / 8 * 8; ++y)
++        for (uint32_t x = 0; x < (uint32_t)(dw + 15) / 16 * 16; ++x) kernel(src.words(), dst.words(), t, p, uint2{x, y});
++    std::vector<Axis> across, down;
++    for (int x = 0; x < dw; ++x) across.push_back(axis(sw, dw, x));
++    for (int y = 0; y < dh; ++y) down.push_back(axis(sh, dh, y));
++    uint64_t wrong = 0, off = 0;
++    std::vector<double> between((size_t)dw * 3);
++    for (int y = 0; y < dh; ++y) {
++        std::fill(between.begin(), between.end(), 0.0);
++        for (size_t j = 0; j < down[y].at.size(); ++j) {
++            const uint32_t *line = src.words() + down[y].at[j] * (srcStride / 4);
++            for (int x = 0; x < dw; ++x) for (size_t i = 0; i < across[x].at.size(); ++i) {
++                const uint32_t v = line[across[x].at[i]];
++                const double w = down[y].w[j] * across[x].w[i];
++                for (int c = 0; c < 3; ++c) between[(size_t)x * 3 + c] += w * (v >> (8 * c) & 255);
++            }
++        }
++        const uint32_t *shown = dst.words() + y * (dstStride / 4);
++        for (int x = 0; x < dw; ++x) {
++            bool bad = shown[x] >> 24 != 255;
++            for (int c = 0; c < 3; ++c) {
++                const double want = fmin(fmax(between[(size_t)x * 3 + c], 0), 255);
++                const int is = shown[x] >> (8 * c) & 255, by = abs(is - (int)nearbyint(want));
++                // Floats against doubles: another code only where the exact value lies on the edge between two.
++                if (by) {++off; bad |= exact || fabs(is - want) > 0.501;}
++            }
++            if (bad && wrong++ < 3) printf("  %s (%d,%d): %08x\n", name, x, y, shown[x]);
++        }
++        for (size_t b = (size_t)dw * 4; b < dstStride && y < dh - 1; ++b) if (((const uint8_t *)shown)[b] != 0x5a && wrong++ < 3) printf("  %s: padding of row %d written\n", name, y);
++    }
++    if (wrong) {printf("FAIL %s %dx%d -> %dx%d: %llu wrong\n", name, sw, sh, dw, dh, (unsigned long long)wrong); ++failed;}
++    else printf("ok %s %dx%d -> %dx%d, %llu codes on an edge\n", name, sw, sh, dw, dh, (unsigned long long)off);
++}
++
++int main(int argc, char **argv) {
++    // The panel's own size, or with an argument one source size of it alone (WxH), so that a caller can run them side by side.
++    int w = 0, h = 0;
++    if (argc > 1 && sscanf(argv[1], "%dx%d", &w, &h) != 2) return 2;
++    const struct {const char *name; Pattern pattern;} all[] = {{"columns", columns}, {"rows", rows}, {"squares", squares}, {"lines", lines}, {"corners", corners}, {"noise", noise}};
++    if (argc > 1) {
++        for (const auto &p : all) run(w, h, 1600, 2560, p.name, p.pattern, 64, 0, true, false);
++        gFlat = 0x12ff8001u; run(w, h, 1600, 2560, "flat", flat, 0, 64, false, true);
++    } else {
++        const int sizes[][4] = {{37, 61, 100, 160}, {100, 160, 100, 160}, {112, 180, 100, 160}, {199, 317, 100, 160}, {200, 320, 100, 160},
++                                {4, 4, 33, 17}, {90, 160, 100, 160}, {100, 180, 100, 160}, {5, 7, 3, 4}};
++        for (const auto &s : sizes) for (int guard = 0; guard < 2; ++guard) {
++            for (const auto &p : all) run(s[0], s[1], s[2], s[3], p.name, p.pattern, guard ? 0 : 20, guard ? 12 : 0, guard, false);
++            for (uint32_t v : {0x00000000u, 0x00ffffffu, 0x7f010203u, 0x80fe807fu}) {gFlat = v; run(s[0], s[1], s[2], s[3], "flat", flat, 8, 8, guard, true);}
++        }
++        // Same size: every pixel is its source pixel.
++        run(100, 160, 100, 160, "same size", noise, 4, 4, true, true);
++        const bool limits = !scanout_scale::ratioFits(3, 100) && !scanout_scale::ratioFits(201, 100) && scanout_scale::ratioFits(4, 0x80000000u) &&
++                             !scanout_scale::rowsFit(100, 10, 396, 1u << 20) && !scanout_scale::rowsFit(100, 10, 402, 1u << 20) && !scanout_scale::rowsFit(100, 0, 400, 1u << 20) &&
++                             !scanout_scale::rowsFit(100, 0xffffffffu, (size_t)1 << 62, 1u << 20) && !scanout_scale::rowsFit(0, 10, 400, 1u << 20);
++        if (!limits) {printf("FAIL a size is taken or refused wrongly\n"); ++failed;}
++    }
++    if (failed) return 1;
++    printf("PASS: scaled frames match the reference, edges held, alpha opaque, nothing outside the buffers touched\n");
++    return 0;
++}

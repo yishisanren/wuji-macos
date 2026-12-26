@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 14:43:31 +0800
+Subject: [PATCH] macOS: command encoding on its own thread by default, inline
+ with m2v-inline-encode=1
+
+What the boot argument m2v-inline-encode=0 did, measured on the tablet: scrolling 106 -> 114-118 pictures a second.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeAdrenoMetalPlugin.mm | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 525c4404243c4aec8fbf844ce174b465719639e9..5fb9113830eb83f1cea64aee4424fdb3ea924289 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -487,9 +487,14 @@ static id deviceForPort(unsigned port) {
+             unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT");
+         else setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT", "1", 1);
+         // Inline encoding on caller thread (gEncodeThread=0; M5.0 promoted default ON; =0 kill-switch).
+-        if (bootArgSet("m2v-inline-encode=0") || bootArgSet("m2v-inline=0"))
+-            unsetenv("METAL2VULKAN_INLINE_ENCODE");
+-        else setenv("METAL2VULKAN_INLINE_ENCODE", "1", 1);
++        // wuji: on macOS off unless =1: the compositor's main thread spends 2.0-2.4 ms on a scrolling frame instead of 5.0-5.7.
++#if TARGET_OS_OSX
++        const bool inlineEncode = bootArgSet("m2v-inline-encode=1");
++#else
++        const bool inlineEncode = !bootArgSet("m2v-inline-encode=0") && !bootArgSet("m2v-inline=0");
++#endif
++        if (inlineEncode) setenv("METAL2VULKAN_INLINE_ENCODE", "1", 1);
++        else unsetenv("METAL2VULKAN_INLINE_ENCODE");
+         // M4.7 kill-switches (all default ON = 1; =0 disables).
+         if (bootArgSet("m2v-dontcare-store=0")) setenv("METAL2VULKAN_DONTCARE_STORE", "0", 1);
+         else unsetenv("METAL2VULKAN_DONTCARE_STORE");

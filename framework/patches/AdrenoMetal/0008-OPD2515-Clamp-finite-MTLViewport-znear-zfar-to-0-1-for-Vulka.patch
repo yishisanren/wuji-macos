@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E7=BB=AB=E7=8C=AB?=
+ <not-shown@invalid>
+Date: Sat, 19 Dec 2026 22:26:25 +0800
+Subject: [PATCH] OPD2515: Clamp finite MTLViewport znear/zfar to [0, 1] for
+ Vulkan compatibility
+
+(cherry picked from commit f82988597d4483e738f535af13060d29c57b48a9)
+---
+ NativeBridgeMetalFrontend.mm         | 15 ++++++++++++---
+ bridge/interface_regressions_host.mm |  7 ++++++-
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index c35191c5065121e4c301053f0b2447d39e607c26..072bc30eea3d24d23bde840b65f51e44793f3061 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4185,12 +4185,21 @@ static inline bool feDedupEnabled() {
+   encCheck(enc,nmb_render_set_depth_stencil(enc->_handle,dHandle),"setDepthStencilState");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
++static inline double clampViewportDepth(double z) {
++ // Apple Metal hardware accepts finite znear/zfar outside [0, 1] (common in OpenGL-ported renderers
++ // passing -1..1) and clamps resulting depth to [0, 1], while Vulkan without
++ // VK_EXT_depth_range_unrestricted rejects minDepth/maxDepth outside [0, 1]. Preserve non-finite
++ // values so metal2vulkan-runtime still reports Refusal::ViewportNotFinite.
++ if(!std::isfinite(z))return z;
++ return z<0.0?0.0:(z>1.0?1.0:z);
++}
+ - (void)setViewport:(MTLViewport)v {
+  MetalTimeScope mtlScope;
+- const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
++ const double znear=clampViewportDepth(v.znear),zfar=clampViewportDepth(v.zfar);
++ const std::array<double,6> values={v.originX,v.originY,v.width,v.height,znear,zfar};
+  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+-                                                 v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
++                                                 v.originX,v.originY,v.width,v.height,znear,zfar]);
+  if(drawStatsOn())[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
+  if(feDedupEnabled() && _hasViewport1 && memcmp(_lastViewport1,bits,sizeof bits)==0)return;
+  memcpy(_lastViewport1,bits,sizeof bits);_hasViewport1=true;
+@@ -4206,7 +4215,7 @@ static inline bool feDedupEnabled() {
+  std::array<double,16*6> values{};
+  for(NSUInteger i=0;i<count;i++) {
+   double *dst=values.data()+i*6;
+-  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
++  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=clampViewportDepth(v[i].znear);dst[5]=clampViewportDepth(v[i].zfar);
+  }
+  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
+ }
+diff --git a/bridge/interface_regressions_host.mm b/bridge/interface_regressions_host.mm
+index 6143656f7e299dcec5f76bbd0a4b23d2755ee0b2..6c734945b99105991dd52ec63f4d25ba49653ed7 100644
+--- a/bridge/interface_regressions_host.mm
++++ b/bridge/interface_regressions_host.mm
+@@ -213,10 +213,15 @@ int main(int argc,char **argv) {@autoreleasepool {
+   pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+   pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+   auto e=[cb renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipeline];
+-  MTLViewport vp[2]={{0,0,8,8,0,1},{4,0,4,8,0,1}};MTLScissorRect sc[2]={{0,0,8,8},{4,2,4,4}};
++  MTLViewport vp[2]={{0,0,8,8,0,1},{4,0,4,8,-1,1}};MTLScissorRect sc[2]={{0,0,8,8},{4,2,4,4}};
+   [e setViewports:vp count:2];[e setScissorRects:sc count:2];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+   auto pixels=readback(dev,cb,target);CHECK(finish(cb));
+   for(unsigned y=0;y<8;y++)for(unsigned x=0;x<8;x++)CHECK(((const uint32_t *)pixels.contents)[y*8+x]==(x>=4 && y>=2 && y<6?0xff0000ffu:0));
++  // Finite viewport depth ranges outside [0, 1] (e.g. OpenGL-ported -1..1) must clamp cleanly rather than refuse the command buffer.
++  auto cb2=[queue commandBuffer];
++  auto e2=[cb2 renderCommandEncoderWithDescriptor:pass];[e2 setRenderPipelineState:pipeline];
++  [e2 setViewport:(MTLViewport){0,0,8,8,-1.0,2.0}];[e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e2 endEncoding];
++  CHECK(finish(cb2));
+  }
+  // A zero-length compressed input infers its layout size and retains the deallocator.
+  auto compressed=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_4x4_LDR width:4 height:4 mipmapped:NO];

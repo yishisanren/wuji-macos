@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Fri, 25 Dec 2026 20:28:34 +0800
+Subject: [PATCH] Metal bridge and plug-in: no path of the computer that builds
+
+Rust's panic messages, the scanout kernel's module name and Turnip's
+options in gpu-build.json named the tree, ~/.cargo and ~/.rustup.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ scripts/build-adreno-metal-bridge.py | 9 +++++++--
+ scripts/build-adreno-metal-plugin.py | 2 +-
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index d74095b76b3c4fb0588db00b0219078224e2bd1f..d468a94d6e395f0e9feada7c16842622d808cdf5 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -83,7 +83,8 @@ def assemble_fixture(source, target):
+     with tempfile.NamedTemporaryFile(dir=target.parent, suffix='.air', delete=False) as stream:
+         temporary = Path(stream.name)
+     try:
+-        subprocess.run([llvm_as, '-o', temporary, source], check=True)
++        # llvm-as records the name it is given: the bare name, not where this tree lies.
++        subprocess.run([llvm_as, '-o', temporary, source.name], cwd=source.parent, check=True)
+         if not target.is_file() or temporary.read_bytes() != target.read_bytes():
+             os.replace(temporary, target)
+     finally:
+@@ -130,7 +131,7 @@ cargo = [cargo_path, '+1.98.0'] + (['-Z', 'build-std=std,panic_unwind'] if ARM64
+ runtime_input = PIN + '\n' + states[-1] + ('\nchecked-draws' if args.check_runtime_draws else '')
+ runtime_id = hashlib.sha256(runtime_input.encode()).hexdigest()[:32]
+ component_id = subprocess.check_output(['git', '-C', str(ROOT / 'drivers/AdrenoMetal'), 'rev-parse', 'HEAD'], text=True).strip()
+-identity = dict(target=args.target, translator=PIN, source_tree=states[-1], component=component_id,
++identity = dict(target=args.target, paths='remapped', translator=PIN, source_tree=states[-1], component=component_id,
+                 runtime=runtime_id,
+                 manifest=hashlib.sha256(manifest.read_text().replace(str(SOURCE), '<translator>').replace(str(ROOT), '<tree>').encode()).hexdigest(),
+                 inputs={name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in {
+@@ -142,6 +143,10 @@ identity = dict(target=args.target, translator=PIN, source_tree=states[-1], comp
+ final = out / args.target / 'libadreno_metal_bridge.a'
+ final.parent.mkdir(exist_ok=True)
+ env = dict(os.environ, NMB_COMPONENT_ID=component_id, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), NMB_YCBCR_AIR=str(ycbcr_air), IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0', MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
++# Panic messages name source files: by these words, not by where they lie on the computer that builds. The last match counts.
++tools = {word: os.environ.get(word.upper() + '_HOME', Path.home() / ('.' + word)) for word in ('cargo', 'rustup')}
++env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join([*filter(None, [os.environ.get('CARGO_ENCODED_RUSTFLAGS') or '\x1f'.join(os.environ.get('RUSTFLAGS', '').split())]),
++    *(f'--remap-path-prefix={path}={word}' for word, path in [*tools.items(), ('unixnu', ROOT), ('metal2vulkan', SOURCE)])])
+ if ARM64E:
+     env['RUSTC_BOOTSTRAP'] = '1'
+ if args.check_only:
+diff --git a/scripts/build-adreno-metal-plugin.py b/scripts/build-adreno-metal-plugin.py
+index 0443894bda63d613779971fccc1f6a43549fcb5f..920b7f002090fe4c838320e0d0a7416a09fc051b 100644
+--- a/scripts/build-adreno-metal-plugin.py
++++ b/scripts/build-adreno-metal-plugin.py
+@@ -55,7 +55,7 @@ TURNIP = ROOT / 'build' / ('mesa-tu-' + args.target) / 'src/freedreno/vulkan/lib
+ turnip_profile = TURNIP.parents[3] / 'builtin-build-profile.json'
+ if turnip_profile.is_file():
+     manifest = json.loads((resources / 'gpu-build.json').read_text())
+-    manifest['turnip'] = json.loads(turnip_profile.read_text())
++    manifest['turnip'] = json.loads(turnip_profile.read_text().replace(str(ROOT), '.'))
+     (resources / 'gpu-build.json').write_text(json.dumps(manifest, indent=2)+'\n')
+ if not TURNIP.is_file():
+     raise SystemExit('Build Turnip first: python3 scripts/build-turnip-darwin.py --target ' + args.target)

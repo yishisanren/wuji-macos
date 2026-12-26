@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 11:41:42 +0800
+Subject: [PATCH] WindowServer's wait for a capture: say what it waits for
+
+The comment said that the GPU alone is waited for. The signal is a completion
+callback itself and comes after those registered before it. No code changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 73a765fd1edcc7e45ee099297fdc5876903264c7..9a70c0297a9e3badeacdc772e567b3c05aa2a2bb 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5230,9 +5230,10 @@ static char kUserDictionaryKey;
+ }
+ #endif
+ // SkyLight ends a flush with this, and gives a picture it took to its reader right away: such a one is drawn when this returns, everything
+-// else only on its way. Asked before the commit, for a completed command buffer has let go of its surfaces; and the GPU alone is waited
+-// for, as completion handlers can need the calling thread. Never longer than half a second: a picture that is late or that the GPU refused
+-// is a failed one, not a stopped render server.
++// else only on its way. Asked before the commit, for a completed command buffer has let go of its surfaces. The bridge's signal comes when the
++// GPU is done and the runtime's completion callbacks registered before the commit have run, not with the GPU alone: one of those that needs the
++// calling thread holds it back although the status says completed. Hence never longer than half a second: a picture that is late or that
++// the GPU refused is a failed one, not a stopped render server.
+ - (BOOL)commitAndWaitUntilSubmitted {
+  BOOL capture=NO;
+ #if TARGET_OS_OSX

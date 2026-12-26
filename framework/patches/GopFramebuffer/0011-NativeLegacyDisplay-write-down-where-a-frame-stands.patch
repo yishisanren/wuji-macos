@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 12:50:36 +0800
+Subject: [PATCH] NativeLegacyDisplay: write down where a frame stands
+
+Comment only: not drawn, drawn by the CPU, drawn by the GPU, handed back, and who takes it on from there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 78f5606aa04824e1881c26d4db266520241dab87..4f6d37953c77a6d319ed8e84e7f17ac7d42cf7cc 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -558,6 +558,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             }
+         }
+     }
++    // Where a frame stands. One at a time is under way, the head of the queue when kickOnce() began it (dpu-scanout, which adds a latch, aside):
++    //                            transferred gpuRequest gpuRetired
++    //   not drawn                     0           -          -      kickOnce() draws it, or leaves it so: retryHead() then tries it once more.
++    //   drawn, by the CPU             1           -          -      Drawn within kickOnce(). finishTransfer() follows at once: retireSwap() hands
++    //                                                               the frame back, or dropSwap() lets go of one the family did not take.
++    //   the GPU draws it              1        the frame     0      It is still in the queue. finishGpuSwap(0): finishTransfer(), as above.
++    //                                                               Failed: not drawn again, and gpuBypass has the CPU draw it at once.
++    //   it does, handed back          1        the frame     1      early-retire, at the offer. finishGpuSwap() lets the next one begin and no
++    //                                                               more: this one is out of the queue, and lost if the GPU failed.
++    //   handed back                   0           -          -      Out of the queue, its client told. Its memory is on show until the next is.
++    // cancelSwapsAfterTimeout() and stop() forget what is under way: a copy that ends later finds no gpuRequest.
+     const OriginalLegacySwapRequest *gpuRequest=nullptr;
+     uint64_t gpuTraceRequest=0;
+     uint64_t gpuLength=0;

@@ -1,0 +1,1841 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rose Ding <not-shown@invalid>
+Date: Sat, 19 Dec 2026 19:57:21 -0800
+Subject: [PATCH] opd2515: concurrent 4-slot MTLCodeGen pool &
+ Apple-sandbox-native shader/pipeline cache
+
+(cherry picked from commit df39ba7d7ce2801c2dc5d4482ff1d4eee813a8f6)
+---
+ NativeAdrenoMetalPlugin.mm                    |  25 +-
+ NativeBridgeMetalFrontend.mm                  | 180 +++++-
+ SandboxShaderPack.h                           | 524 ++++++++++++++++++
+ SharedShaderCache.h                           |  22 +-
+ bridge/NativeMetalArchive.rs                  |  56 ++
+ bridge/NativeMetalBridge.rs                   |  22 +-
+ .../0098-adreno-sandbox-metal-cache.patch     | 450 +++++++++++++++
+ tests/sandbox_shader_pack_test.mm             | 340 ++++++++++++
+ 8 files changed, 1597 insertions(+), 22 deletions(-)
+ create mode 100644 SandboxShaderPack.h
+ create mode 100644 bridge/patches/0098-adreno-sandbox-metal-cache.patch
+ create mode 100644 tests/sandbox_shader_pack_test.mm
+
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 0e259bb73a1d0661bdc064d3d357b888b8c19af0..23eb5b4ff4ab1ce458bd441070c660b24186d556 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -15,6 +15,7 @@
+ #include <os/log.h>
+ #include "NativeRenderServer.h"
+ #include "SharedShaderCache.h"
++#include "SandboxShaderPack.h"
+ #include <pthread.h>
+ #include <thread>
+ #include <dlfcn.h>
+@@ -273,8 +274,14 @@ static id clientDevice(unsigned port) {
+         // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
+         // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
+         // limit within seconds).
+-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
++        if (i == 0) {
++            strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]);
++            if (!sandboxpack::sandboxAllowsWrite(candidates[i])) continue;
++            mkdir(candidates[i], 0700);
++            strlcat(candidates[i], "/", sizeof candidates[i]);
++        }
+         if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
++        if (!sandboxpack::sandboxAllowsWrite(candidates[i])) continue;
+         mkdir(candidates[i], 0700);
+         if (access(candidates[i], W_OK) != 0) continue;
+         ++usable;
+@@ -286,6 +293,22 @@ static id clientDevice(unsigned port) {
+         }
+         if (!device && !lastError[0]) lastError = nmb_last_error();
+     }
++    if (!device && !usable) {
++        const std::string sandboxDir = sandboxpack::findSandboxMetalCacheDir("opd_m2v", "functions0.data");
++        if (!sandboxDir.empty()) {
++            setenv("METAL2VULKAN_SANDBOX_METAL_CACHE", "1", 1);
++            @try {
++                device = native_bridge_metal_open(turnip, sandboxDir.c_str(), registryID, nullptr);
++            } @catch (NSException *exception) {
++                device = nil;
++                lastError = "exception";
++            }
++            if (!device) {
++                unsetenv("METAL2VULKAN_SANDBOX_METAL_CACHE");
++                if (!lastError[0]) lastError = nmb_last_error();
++            }
++        }
++    }
+     if (!device && !usable) {
+         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
+         const char *path = candidates[0][0] ? candidates[0] : candidates[1][0] ? candidates[1] : "/var/mobile/tmp/m2v";
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 013a775cf05d1a944d413a46cc3561301cdca943..c35191c5065121e4c301053f0b2447d39e607c26 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -60,6 +60,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
+ #include <sys/stat.h>
+ #include "bridge/NativeMetalObjects.h"
+ #include "SharedShaderCache.h"
++#include "SandboxShaderPack.h"
+ #include "QueuePriority.h"
+ #include "RenderWorkerScheduling.h"
+ #include "NativeBridgeMetalFrontend.h"
+@@ -842,16 +843,31 @@ static std::string gSystemCacheText;
+ static std::atomic<uint64_t> gCompileSystem;
+ struct NBShaderCacheHeader {uint32_t magic,warningBytes;uint64_t metallibBytes;unsigned char digest[CC_SHA256_DIGEST_LENGTH];};
+ static const uint32_t kNBShaderCacheMagic=0x3143534e;   // "NSC1"
+-static NSString *shaderCacheName(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request) {
++static void shaderCacheDigest(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request,uint8_t out[CC_SHA256_DIGEST_LENGTH]) {
+  CC_SHA256_CTX context;CC_SHA256_Init(&context);
+  CC_SHA256_Update(&context,uuid,16);CC_SHA256_Update(&context,&type,sizeof type);
+  CC_SHA256_Update(&context,request.data(),(CC_LONG)request.size());
+- unsigned char key[CC_SHA256_DIGEST_LENGTH];CC_SHA256_Final(key,&context);
++ CC_SHA256_Final(out,&context);
++}
++static NSString *shaderCacheName(const uint8_t key[CC_SHA256_DIGEST_LENGTH]) {
+  char name[2*CC_SHA256_DIGEST_LENGTH+8];
+  for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)snprintf(name+2*i,3,"%02x",key[i]);
+  strlcat(name,".reply",sizeof name);
+  return @(name);
+ }
++static sandboxpack::ShaderPackStore *sandboxShaderPack() {
++ static sandboxpack::ShaderPackStore *store=nullptr;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
++  const std::string dir=sandboxpack::findSandboxMetalCacheDir("opd_nsc1","libraries.data");
++  if(dir.empty())return;
++  auto *candidate=new sandboxpack::ShaderPackStore(dir);
++  if(candidate->openAndLoad())store=candidate;
++  else delete candidate;
++ });
++ return store;
++}
+ static NSString *shaderCachePath(NSString *name) {
+  static NSString *directory;
+  static dispatch_once_t once;
+@@ -866,6 +882,8 @@ static NSString *shaderCachePath(NSString *name) {
+   if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
+   for(NSString *root in roots) {
+    NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
++   const std::string probe=std::string(path.fileSystemRepresentation)+"/.write-probe";
++   if(!sandboxpack::sandboxAllowsWrite(probe))continue;
+    const bool isSys=(gSystemCacheState==2 && !gCacheRoot.empty() && !strcmp(root.UTF8String,gCacheRoot.c_str()));
+    NSDictionary *attrs=isSys?@{NSFilePosixPermissions:@(0755)}:nil;
+    if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:attrs error:nil] &&
+@@ -891,11 +909,20 @@ static bool shaderCacheDecode(NSData *file,NSData **metallib,NSString **warnings
+  *metallib=[NSData dataWithBytes:payload+header.warningBytes length:(NSUInteger)header.metallibBytes];
+  return true;
+ }
+-// The reply at `path` in this process's directory, else the one of that name the system layer holds (the render server's, read by
+-// the layer's owner and mode rules), checked the same way: a reply the layer holds is one this process does not compile.
+-static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSString **warnings) {
++// The reply at `path` in this process's directory, else the sandbox-native Metal pack (libraries.data/list), else the system layer.
++static bool shaderCacheRead(NSString *path,NSString *name,const uint8_t key[CC_SHA256_DIGEST_LENGTH],NSData **metallib,NSString **warnings) {
+  NSData *file=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]:nil;
+  if(shaderCacheDecode(file,metallib,warnings))return true;
++ if(!path && !getenv("NATIVE_METAL_NO_SHADER_CACHE")) {
++  if(auto *pack=sandboxShaderPack()) {
++   std::vector<uint8_t> packedLib;std::string packedWarn;
++   if(pack->read(key,packedLib,packedWarn)) {
++    *warnings=packedWarn.empty()?nil:[[NSString alloc] initWithBytes:packedWarn.data() length:packedWarn.size() encoding:NSUTF8StringEncoding];
++    *metallib=[NSData dataWithBytes:packedLib.data() length:packedLib.size()];
++    return true;
++   }
++  }
++ }
+  if(gSystemCacheState!=1 || getenv("NATIVE_METAL_NO_SHADER_CACHE"))return false;
+  size_t length=0;
+  uint8_t *bytes=nmb_system_cache_read([@"native-metal-shaders/" stringByAppendingString:name].UTF8String,256u<<20,&length);
+@@ -905,8 +932,17 @@ static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSSt
+  if(good)gCompileSystem++;
+  return good;
+ }
+-static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings) {
+- if(!path || !metallib.length)return;
++static void shaderCacheWrite(NSString *path,const uint8_t key[CC_SHA256_DIGEST_LENGTH],NSData *metallib,NSString *warnings) {
++ if(!metallib.length)return;
++ if(!path) {
++  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
++  if(auto *pack=sandboxShaderPack()) {
++   NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
++   (void)pack->write(key,(const uint8_t *)metallib.bytes,metallib.length,
++                     warned.length?(const char *)warned.bytes:nullptr,warned.length);
++  }
++  return;
++ }
+  NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
+  NBShaderCacheHeader header={kNBShaderCacheMagic,(uint32_t)warned.length,metallib.length,{}};
+  NSMutableData *file=[NSMutableData dataWithCapacity:sizeof header+warned.length+metallib.length];
+@@ -925,13 +961,62 @@ static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings)
+ // and refused.
+ static char gCompilerLoaded[16]="untried";
+ static std::atomic<uint32_t> gStitchMade,gStitchFailed;
++static constexpr size_t kCodeGenPoolSize=4;
++struct NBCodeGenSlot {
++ std::mutex lock;
++ void *service=nullptr;
++};
++struct NBInFlightCompile {
++ std::mutex lock;
++ std::condition_variable cv;
++ bool done=false;
++ NSData *metallib=nil;
++ NSString *warnings=nil;
++ NSString *failure=nil;
++};
++struct NBCodeGenRuntimeState {
++ NBCodeGenSlot pool[kCodeGenPoolSize];
++ std::mutex createMu;
++ std::atomic<uint32_t> nextSlot{0};
++ std::mutex inflightMu;
++ std::unordered_map<std::array<uint8_t,32>,std::shared_ptr<NBInFlightCompile>,sandboxpack::KeyHash> inflight;
++};
++struct NBInFlightGuard {
++ NBCodeGenRuntimeState *state;
++ std::array<uint8_t,32> key;
++ std::shared_ptr<NBInFlightCompile> entry;
++ bool committed=false;
++ ~NBInFlightGuard() {
++  if(committed)return;
++  {
++   std::lock_guard<std::mutex> lk(entry->lock);
++   if(!entry->done) {
++    entry->failure=@"the Metal compiler aborted unexpectedly";
++    entry->done=true;
++   }
++  }
++  entry->cv.notify_all();
++  std::lock_guard<std::mutex> g(state->inflightMu);
++  state->inflight.erase(key);
++ }
++ void finish(NSData *lib,NSString *warn,NSString *fail) {
++  {
++   std::lock_guard<std::mutex> lk(entry->lock);
++   entry->metallib=lib;entry->warnings=warn;entry->failure=fail;entry->done=true;
++  }
++  entry->cv.notify_all();
++  {std::lock_guard<std::mutex> g(state->inflightMu);state->inflight.erase(key);}
++  committed=true;
++ }
++};
+ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
+- static void *service;
++ static void *(*createFn)(const char *);
+  static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
+  static unsigned char compilerUuid[16];
+  static dispatch_once_t once;
+- static std::mutex lock;
++ static NBCodeGenRuntimeState *rtState=nullptr;
+  dispatch_once(&once,^{
++  rtState=new NBCodeGenRuntimeState();
+   static const char kFramework[]="/System/Library/PrivateFrameworks/MTLCompiler.framework";
+   // The top-level path, then the version the framework's own Current link names (macOS), then the highest version directory: iOS 27
+   // ships the framework with no top-level link and no Current (Versions/32023 and 32024 in the shared cache, each directory holding only
+@@ -976,9 +1061,9 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
+   const size_t versions=path.find("/Versions/");
+   strlcpy(gCompilerLoaded,!library?"none":versions==std::string::npos?"top":path.substr(versions+10,path.rfind('/')-versions-10).c_str(),
+           sizeof gCompilerLoaded);
+-  void *(*create)(const char *)=library?(void *(*)(const char *))dlsym(library,"MTLCodeGenServiceCreate"):nullptr;
++  createFn=library?(void *(*)(const char *))dlsym(library,"MTLCodeGenServiceCreate"):nullptr;
+   build=library?(void (*)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply))dlsym(library,"MTLCodeGenServiceBuildRequest"):nullptr;
+-  service=create && build?create("native-metal"):nullptr;
++  if(createFn && build)rtState->pool[0].service=createFn("native-metal");
+   Dl_info info;
+   if(build && dladdr((const void *)build,&info) && info.dli_fbase) {
+    const mach_header_64 *header=(const mach_header_64 *)info.dli_fbase;
+@@ -987,22 +1072,73 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
+     if(((const load_command *)command)->cmd==LC_UUID){memcpy(compilerUuid,((const uuid_command *)command)->uuid,16);break;}
+   }
+  });
+- if(!service){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
+- NSString *cachedName=shaderCacheName(compilerUuid,type,request);
++ if(!rtState || !rtState->pool[0].service || !build){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
++ uint8_t keyBytes[CC_SHA256_DIGEST_LENGTH];
++ shaderCacheDigest(compilerUuid,type,request,keyBytes);
++ NSString *cachedName=shaderCacheName(keyBytes);
+  NSString *cached=shaderCachePath(cachedName);
+  NSData *kept=nil;NSString *keptWarnings=nil;
+- if(shaderCacheRead(cached,cachedName,&kept,&keptWarnings)) {
++ if(shaderCacheRead(cached,cachedName,keyBytes,&kept,&keptWarnings)) {
++  gCompileCached++;
++  *warnings=keptWarnings;*failure=nil;
++  return kept;
++ }
++ // Singleflight: coalesce concurrent identical compiles within this process so duplicate requests wait instead of recompiling.
++ std::array<uint8_t,32> keyArr;
++ memcpy(keyArr.data(),keyBytes,32);
++ std::shared_ptr<NBInFlightCompile> entry;
++ bool leader=false;
++ {
++  std::lock_guard<std::mutex> g(rtState->inflightMu);
++  auto it=rtState->inflight.find(keyArr);
++  if(it!=rtState->inflight.end()) {
++   entry=it->second;
++  } else {
++   entry=std::make_shared<NBInFlightCompile>();
++   rtState->inflight[keyArr]=entry;
++   leader=true;
++  }
++ }
++ if(!leader) {
++  std::unique_lock<std::mutex> lk(entry->lock);
++  entry->cv.wait(lk,[&]{return entry->done;});
++  if(!entry->failure && entry->metallib)gCompileCached++;
++  *warnings=entry->warnings;*failure=entry->failure;
++  return entry->failure?nil:entry->metallib;
++ }
++ NBInFlightGuard guard{rtState,keyArr,entry,false};
++ // Re-check disk cache once elected leader in case an earlier leader just finished writing.
++ if(shaderCacheRead(cached,cachedName,keyBytes,&kept,&keptWarnings)) {
++  guard.finish(kept,keptWarnings,nil);
+   gCompileCached++;
+   *warnings=keptWarnings;*failure=nil;
+   return kept;
+  }
++ // Bounded concurrent compiler pool (4 independent MTLCodeGenService instances, each guarded by its own mutex).
++ size_t slotIdx=rtState->nextSlot.fetch_add(1,std::memory_order_relaxed)%kCodeGenPoolSize;
++ std::unique_lock<std::mutex> slotGuard;
++ for(size_t attempt=0;attempt<kCodeGenPoolSize;attempt++) {
++  const size_t cand=(slotIdx+attempt)%kCodeGenPoolSize;
++  std::unique_lock<std::mutex> tryLk(rtState->pool[cand].lock,std::try_to_lock);
++  if(tryLk.owns_lock()){slotIdx=cand;slotGuard=std::move(tryLk);break;}
++ }
++ if(!slotGuard.owns_lock())slotGuard=std::unique_lock<std::mutex>(rtState->pool[slotIdx].lock);
++ if(!rtState->pool[slotIdx].service && createFn) {
++  std::lock_guard<std::mutex> cg(rtState->createMu);
++  rtState->pool[slotIdx].service=createFn("native-metal");
++ }
++ if(!rtState->pool[slotIdx].service && slotIdx!=0) {
++  slotGuard.unlock();
++  slotIdx=0;
++  slotGuard=std::unique_lock<std::mutex>(rtState->pool[0].lock);
++ }
++ void *svc=rtState->pool[slotIdx].service;
+  __block NSData *metallib=nil;
+  __block NSString *warned=nil,*message=nil;
+  __block bool called=false;
+  {
+-  std::lock_guard<std::mutex> guard(lock);
+   const uint64_t compileBegan=nowUs();
+-  onLargeStack(^{build(service,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
++  onLargeStack(^{build(svc,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
+    called=true;
+    uint32_t header=0,warning=0;
+    if(reply && length>=16){memcpy(&header,(const uint8_t *)reply+8,4);memcpy(&warning,(const uint8_t *)reply+12,4);}
+@@ -1015,9 +1151,11 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
+   });});
+   gTimeCompile.add(compileBegan);
+  }
++ slotGuard.unlock();
+  if(!called)message=@"the Metal compiler did not answer";
++ if(!message)shaderCacheWrite(cached,keyBytes,metallib,warned);
++ guard.finish(metallib,warned,message);
+  *warnings=warned;*failure=message;
+- if(!message)shaderCacheWrite(cached,metallib,warned);
+  return message?nil:metallib;
+ }
+ // Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments
+@@ -1075,7 +1213,13 @@ static NSString *compileArguments(MTLCompileOptions *options) {
+  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
+   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
+  }];
+- [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
++ static NSString *cachedModCache=nil;
++ static dispatch_once_t modCacheOnce;
++ dispatch_once(&modCacheOnce,^{
++  const std::string modDir=sandboxpack::findModuleCacheDir();
++  cachedModCache=!modDir.empty()?@(modDir.c_str()):[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"];
++ });
++ [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:cachedModCache])];
+  return [arguments componentsJoinedByString:@" "];
+ }
+ static NSError *nbError(NSString *why) {
+diff --git a/SandboxShaderPack.h b/SandboxShaderPack.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf44decbb844e9e39c98344146155124ecec1a92
+--- /dev/null
++++ b/SandboxShaderPack.h
+@@ -0,0 +1,524 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// Crash-safe, multi-process/multi-thread 2-file shader cache pack matching Apple's
++// Metal sandbox allowlist:
++//   <DARWIN_USER_CACHE_DIR>[/<CFBundleIdentifier>]/com.apple.metal/<subdir>/
++//     libraries.data       (append-only SHA-256-verified framed records)
++//     libraries.list       (fast lookup index, atomically updated via libraries.list.tmp)
++//
++// Chromium's macOS gpu.sb, WebKit's GPU sandbox, and App Sandbox explicitly allow
++// file-read*/file-write-create/file-write-data/file-write-unlink on:
++//   ^<dir>/com\.apple\.metal/[^/]+/(libraries|functions)[0-9]*\.(data|list)(\.tmp)?$
++// Using this exact 2-file contract gives strongly sandboxed GPU processes (Ego Lite,
++// Google Chrome, Electron, WebKit) full persistent shader caching across restarts
++// with zero sandbox violations and zero external daemons.
++
++#include <CommonCrypto/CommonDigest.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <array>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++extern "C" int sandbox_check(pid_t pid, const char *operation, int type, ...);
++
++namespace sandboxpack {
++
++static constexpr uint32_t kDataMagic = 0x3150534Eu;   // "NSP1"
++static constexpr uint32_t kIndexMagic = 0x3149534Eu;  // "NSI1"
++static constexpr uint64_t kMaxDataBytes = 128ull << 20;
++static constexpr uint32_t kMaxEntryBytes = 32u << 20;
++static constexpr int kSandboxFilterPathNoReport = 1 | 0x40000000;
++
++struct RecordHeader {
++    uint32_t magic;
++    uint32_t warningBytes;
++    uint64_t metallibBytes;
++    uint8_t key[32];
++    uint8_t digest[32];
++};
++static_assert(sizeof(RecordHeader) == 80, "RecordHeader layout");
++
++struct IndexHeader {
++    uint32_t magic;
++    uint32_t count;
++    uint64_t dataBytes;
++};
++static_assert(sizeof(IndexHeader) == 16, "IndexHeader layout");
++
++struct IndexEntry {
++    uint8_t key[32];
++    uint64_t offset;
++    uint32_t warningBytes;
++    uint32_t metallibBytes;
++};
++static_assert(sizeof(IndexEntry) == 48, "IndexEntry layout");
++
++struct KeyHash {
++    size_t operator()(const std::array<uint8_t, 32> &k) const noexcept {
++        size_t h = 0;
++        memcpy(&h, k.data(), sizeof h);
++        return h;
++    }
++};
++
++inline bool flockRetry(int fd, int op) {
++    while (flock(fd, op) != 0) {
++        if (errno == EINTR) continue;
++        return false;
++    }
++    return true;
++}
++
++inline std::string canonicalDir(const std::string &raw) {
++    if (raw.empty()) return {};
++    char resolved[PATH_MAX];
++    std::string out = realpath(raw.c_str(), resolved) ? std::string(resolved) : raw;
++    while (out.size() > 1 && out.back() == '/') out.pop_back();
++    return out;
++}
++
++// Walk up to the longest existing ancestor of `path` and canonicalize it via realpath().
++// Required on macOS 27 because sandbox_check(SANDBOX_FILTER_PATH) always returns 1 on
++// non-existent leaf paths and does not match uncanonicalized /var symlinks.
++inline std::string canonicalExistingAncestor(const std::string &path) {
++    if (path.empty()) return {};
++    std::string cur = path;
++    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
++    for (;;) {
++        struct stat st = {};
++        if (stat(cur.c_str(), &st) == 0) {
++            return canonicalDir(cur);
++        }
++        const size_t slash = cur.rfind('/');
++        if (slash == std::string::npos || slash == 0) {
++            return "/";
++        }
++        cur.resize(slash);
++        while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
++    }
++}
++
++// True when this process's Seatbelt sandbox grants general file creation & writing in `path`
++// (checked against its longest existing canonical ancestor without emitting a violation report).
++// Processes with general cache access (WindowServer, iconservicesagent, non-sandboxed apps)
++// return true; Chromium gpu.sb (which allows only directory creation + specific Metal filenames)
++// returns false for loose-file dirs so it cleanly routes to findSandboxMetalCacheDir().
++inline bool sandboxAllowsWrite(const std::string &path) {
++    if (sandbox_check(getpid(), nullptr, 0) != 1) return true;
++    const std::string anc = canonicalExistingAncestor(path);
++    if (anc.empty()) return false;
++    return sandbox_check(getpid(), "file-write-create", kSandboxFilterPathNoReport, anc.c_str()) == 0 &&
++           sandbox_check(getpid(), "file-write-data", kSandboxFilterPathNoReport, anc.c_str()) == 0;
++}
++
++inline bool sandboxAllowsDirCreate(const std::string &existingDir) {
++    if (sandbox_check(getpid(), nullptr, 0) != 1) return true;
++    const std::string canon = canonicalDir(existingDir);
++    if (canon.empty()) return false;
++    return sandbox_check(getpid(), "file-write-create", kSandboxFilterPathNoReport, canon.c_str()) == 0;
++}
++
++inline std::string currentBundleIdentifier() {
++    CFBundleRef bundle = CFBundleGetMainBundle();
++    if (!bundle) return {};
++    CFStringRef bid = CFBundleGetIdentifier(bundle);
++    if (!bid) return {};
++    char buf[256] = {};
++    if (!CFStringGetCString(bid, buf, sizeof buf, kCFStringEncodingUTF8) || !buf[0]) return {};
++    for (const char *p = buf; *p; ++p) {
++        if (*p == '/' || *p == '\\') return {};
++    }
++    return std::string(buf);
++}
++
++// Find a sandbox-writable single-level subdirectory under com.apple.metal/ whose
++// probeFile (e.g. "libraries.data" or "functions0.data") is writable without
++// emitting Seatbelt violation reports.
++inline std::string findSandboxMetalCacheDir(const char *subdir, const char *probeFile) {
++    if (!subdir || !*subdir || !probeFile || !*probeFile) return {};
++    char rawCache[PATH_MAX] = {};
++    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, rawCache, sizeof rawCache) || !rawCache[0]) return {};
++    const std::string base = canonicalDir(rawCache);
++    if (base.empty()) return {};
++
++    std::vector<std::string> roots;
++    const std::string bid = currentBundleIdentifier();
++    if (!bid.empty()) roots.push_back(base + "/" + bid);
++    roots.push_back(base);
++
++    for (const std::string &root : roots) {
++        const std::string metalDir = root + "/com.apple.metal";
++        struct stat stCheck = {};
++        if (stat(metalDir.c_str(), &stCheck) == 0 && S_ISDIR(stCheck.st_mode)) {
++            if (!sandboxAllowsDirCreate(metalDir)) continue;
++        } else if (stat(root.c_str(), &stCheck) == 0 && S_ISDIR(stCheck.st_mode)) {
++            if (!sandboxAllowsDirCreate(root)) continue;
++        } else {
++            // Fresh container/profile: only try creating <root> when <base> permits directory creation.
++            if (!sandboxAllowsDirCreate(base)) continue;
++            (void)mkdir(root.c_str(), 0700);
++        }
++        const std::string leafDir = metalDir + "/" + subdir;
++        const std::string probePath = leafDir + "/" + probeFile;
++        (void)mkdir(metalDir.c_str(), 0700);
++        (void)mkdir(leafDir.c_str(), 0700);
++        struct stat st = {};
++        if (stat(leafDir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
++        const int fd = open(probePath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++        if (fd >= 0) {
++            close(fd);
++            return leafDir;
++        }
++    }
++    return {};
++}
++
++// Return a sandbox-writable temporary directory for clang's -fmodules-cache-path.
++inline std::string findModuleCacheDir() {
++    char rawTmp[PATH_MAX] = {};
++    if (confstr(_CS_DARWIN_USER_TEMP_DIR, rawTmp, sizeof rawTmp) && rawTmp[0]) {
++        const std::string tmp = canonicalDir(rawTmp);
++        if (!tmp.empty()) {
++            const std::string tempItems = tmp + "/TemporaryItems";
++            const std::string modDir = tempItems + "/m2v-msl";
++            if (sandboxAllowsWrite(modDir)) {
++                (void)mkdir(tempItems.c_str(), 0700);
++                (void)mkdir(modDir.c_str(), 0700);
++                struct stat st = {};
++                if (stat(modDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && access(modDir.c_str(), W_OK) == 0) {
++                    return modDir;
++                }
++            }
++            const std::string plain = tmp + "/m2v-msl";
++            if (sandboxAllowsWrite(plain)) {
++                (void)mkdir(plain.c_str(), 0700);
++                struct stat st = {};
++                if (stat(plain.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && access(plain.c_str(), W_OK) == 0) {
++                    return plain;
++                }
++            }
++        }
++    }
++    return {};
++}
++
++class ShaderPackStore {
++public:
++    explicit ShaderPackStore(std::string dir, uint64_t maxBytes = kMaxDataBytes)
++        : dir_(std::move(dir)),
++          dataPath_(dir_ + "/libraries.data"),
++          listPath_(dir_ + "/libraries.list"),
++          listTmpPath_(dir_ + "/libraries.list.tmp"),
++          maxBytes_(maxBytes) {}
++
++    bool openAndLoad() {
++        std::lock_guard<std::mutex> g(mu_);
++        if (ready_) return true;
++        if (dir_.empty()) return false;
++        const int fd = open(dataPath_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++        if (fd < 0) return false;
++        if (!flockRetry(fd, LOCK_SH)) {
++            close(fd);
++            return false;
++        }
++        struct stat st = {};
++        const uint64_t fileLen = (fstat(fd, &st) == 0 && st.st_size > 0) ? (uint64_t)st.st_size : 0;
++        const uint64_t indexedUpTo = loadIndexLocked(fileLen);
++        if (indexedUpTo < fileLen) {
++            scanTailLocked(fd, indexedUpTo, fileLen);
++        }
++        (void)flockRetry(fd, LOCK_UN);
++        close(fd);
++        ready_ = true;
++        return true;
++    }
++
++    bool read(const uint8_t key[32], std::vector<uint8_t> &metallibOut, std::string &warningsOut) {
++        std::array<uint8_t, 32> k;
++        memcpy(k.data(), key, 32);
++
++        IndexEntry ent = {};
++        {
++            std::lock_guard<std::mutex> g(mu_);
++            if (!ready_) return false;
++            auto it = index_.find(k);
++            if (it == index_.end()) return false;
++            ent = it->second;
++        }
++        if (ent.metallibBytes == 0 ||
++            ent.warningBytes > kMaxEntryBytes ||
++            ent.metallibBytes > kMaxEntryBytes - ent.warningBytes) {
++            return false;
++        }
++
++        const int fd = open(dataPath_.c_str(), O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return false;
++
++        RecordHeader hdr = {};
++        const bool ok = preadAll(fd, &hdr, sizeof hdr, ent.offset) &&
++                        hdr.magic == kDataMagic &&
++                        memcmp(hdr.key, key, 32) == 0 &&
++                        hdr.warningBytes == ent.warningBytes &&
++                        hdr.metallibBytes == ent.metallibBytes;
++        if (!ok) {
++            close(fd);
++            return false;
++        }
++        const size_t payloadLen = (size_t)hdr.warningBytes + (size_t)hdr.metallibBytes;
++        std::vector<uint8_t> payload(payloadLen);
++        const bool readOk = preadAll(fd, payload.data(), payloadLen, ent.offset + sizeof hdr);
++        close(fd);
++        if (!readOk) return false;
++
++        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
++        CC_SHA256(payload.data(), (CC_LONG)payloadLen, digest);
++        if (memcmp(digest, hdr.digest, sizeof digest) != 0) return false;
++
++        if (hdr.warningBytes > 0) {
++            warningsOut.assign(reinterpret_cast<const char *>(payload.data()), hdr.warningBytes);
++        } else {
++            warningsOut.clear();
++        }
++        metallibOut.assign(payload.begin() + hdr.warningBytes, payload.end());
++        return true;
++    }
++
++    bool write(const uint8_t key[32], const uint8_t *metallib, size_t metallibLen, const char *warnings, size_t warningsLen) {
++        if (!warnings) warningsLen = 0;
++        if (!metallib || metallibLen == 0) return false;
++        if (warningsLen > kMaxEntryBytes || metallibLen > kMaxEntryBytes - warningsLen) return false;
++
++        std::array<uint8_t, 32> k;
++        memcpy(k.data(), key, 32);
++
++        std::lock_guard<std::mutex> g(mu_);
++        if (!ready_) return false;
++        if (index_.find(k) != index_.end()) return true;
++
++        const int fd = open(dataPath_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++        if (fd < 0) return false;
++        if (!flockRetry(fd, LOCK_EX)) {
++            close(fd);
++            return false;
++        }
++
++        struct stat st = {};
++        const uint64_t curLen = (fstat(fd, &st) == 0 && st.st_size > 0) ? (uint64_t)st.st_size : 0;
++        if (curLen > scannedBytes_) {
++            scanTailLocked(fd, scannedBytes_, curLen);
++        }
++        // Heal any torn/corrupt tail left by an earlier SIGKILL/OOM crash before appending.
++        uint64_t writeBase = curLen;
++        if (scannedBytes_ < curLen) {
++            if (ftruncate(fd, (off_t)scannedBytes_) != 0) {
++                (void)flockRetry(fd, LOCK_UN);
++                close(fd);
++                return false;
++            }
++            writeBase = scannedBytes_;
++        }
++        if (index_.find(k) != index_.end()) {
++            (void)flockRetry(fd, LOCK_UN);
++            close(fd);
++            return true;
++        }
++
++        const uint64_t recLen = (uint64_t)sizeof(RecordHeader) + (uint64_t)warningsLen + (uint64_t)metallibLen;
++        if (writeBase > maxBytes_ || recLen > maxBytes_ - writeBase) {
++            (void)flockRetry(fd, LOCK_UN);
++            close(fd);
++            return false;
++        }
++
++        RecordHeader hdr = {};
++        hdr.magic = kDataMagic;
++        hdr.warningBytes = (uint32_t)warningsLen;
++        hdr.metallibBytes = (uint64_t)metallibLen;
++        memcpy(hdr.key, key, 32);
++
++        CC_SHA256_CTX ctx;
++        CC_SHA256_Init(&ctx);
++        if (warningsLen > 0) CC_SHA256_Update(&ctx, warnings, (CC_LONG)warningsLen);
++        CC_SHA256_Update(&ctx, metallib, (CC_LONG)metallibLen);
++        CC_SHA256_Final(hdr.digest, &ctx);
++
++        const uint64_t offset = writeBase;
++        bool ok = pwriteAll(fd, &hdr, sizeof hdr, offset);
++        if (ok && warningsLen > 0) ok = pwriteAll(fd, warnings, warningsLen, offset + sizeof hdr);
++        if (ok) ok = pwriteAll(fd, metallib, metallibLen, offset + sizeof hdr + warningsLen);
++
++        if (!ok) {
++            (void)ftruncate(fd, (off_t)writeBase);
++            (void)flockRetry(fd, LOCK_UN);
++            close(fd);
++            return false;
++        }
++
++        IndexEntry ent = {};
++        memcpy(ent.key, key, 32);
++        ent.offset = offset;
++        ent.warningBytes = (uint32_t)warningsLen;
++        ent.metallibBytes = (uint32_t)metallibLen;
++        index_[k] = ent;
++        scannedBytes_ = offset + recLen;
++
++        persistIndexLocked(scannedBytes_);
++        (void)flockRetry(fd, LOCK_UN);
++        close(fd);
++        return true;
++    }
++
++    size_t entryCount() const {
++        std::lock_guard<std::mutex> g(mu_);
++        return index_.size();
++    }
++
++    const std::string &directory() const { return dir_; }
++
++private:
++    static bool preadAll(int fd, void *buf, size_t len, uint64_t off) {
++        uint8_t *p = static_cast<uint8_t *>(buf);
++        size_t done = 0;
++        while (done < len) {
++            ssize_t n = pread(fd, p + done, len - done, (off_t)(off + done));
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) return false;
++            done += (size_t)n;
++        }
++        return true;
++    }
++
++    static bool pwriteAll(int fd, const void *buf, size_t len, uint64_t off) {
++        const uint8_t *p = static_cast<const uint8_t *>(buf);
++        size_t done = 0;
++        while (done < len) {
++            ssize_t n = pwrite(fd, p + done, len - done, (off_t)(off + done));
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) return false;
++            done += (size_t)n;
++        }
++        return true;
++    }
++
++    uint64_t loadIndexLocked(uint64_t fileLen) {
++        const int fd = open(listPath_.c_str(), O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return 0;
++        struct stat st = {};
++        if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(IndexHeader)) {
++            close(fd);
++            return 0;
++        }
++        IndexHeader ih = {};
++        if (!preadAll(fd, &ih, sizeof ih, 0) || ih.magic != kIndexMagic || ih.dataBytes > fileLen) {
++            close(fd);
++            return 0;
++        }
++        const uint64_t expectedSize = sizeof(IndexHeader) + (uint64_t)ih.count * sizeof(IndexEntry);
++        if ((uint64_t)st.st_size != expectedSize || ih.count > 65536) {
++            close(fd);
++            return 0;
++        }
++        std::vector<IndexEntry> entries(ih.count);
++        if (ih.count > 0 && !preadAll(fd, entries.data(), entries.size() * sizeof(IndexEntry), sizeof ih)) {
++            close(fd);
++            return 0;
++        }
++        close(fd);
++        index_.clear();
++        index_.reserve(ih.count);
++        for (const IndexEntry &e : entries) {
++            if (e.metallibBytes == 0 ||
++                e.warningBytes > kMaxEntryBytes ||
++                e.metallibBytes > kMaxEntryBytes - e.warningBytes) {
++                index_.clear();
++                scannedBytes_ = 0;
++                return 0;
++            }
++            const uint64_t recLen = (uint64_t)sizeof(RecordHeader) + (uint64_t)e.warningBytes + (uint64_t)e.metallibBytes;
++            if (e.offset > fileLen || recLen > fileLen - e.offset) {
++                index_.clear();
++                scannedBytes_ = 0;
++                return 0;
++            }
++            std::array<uint8_t, 32> k;
++            memcpy(k.data(), e.key, 32);
++            index_[k] = e;
++        }
++        scannedBytes_ = ih.dataBytes;
++        return ih.dataBytes;
++    }
++
++    void scanTailLocked(int fd, uint64_t startOff, uint64_t fileLen) {
++        uint64_t off = startOff;
++        while (off <= fileLen && fileLen - off >= sizeof(RecordHeader)) {
++            RecordHeader hdr = {};
++            if (!preadAll(fd, &hdr, sizeof hdr, off)) break;
++            if (hdr.magic != kDataMagic ||
++                hdr.metallibBytes == 0 ||
++                hdr.warningBytes > kMaxEntryBytes ||
++                hdr.metallibBytes > (uint64_t)(kMaxEntryBytes - hdr.warningBytes)) {
++                break;
++            }
++            const uint64_t recLen = (uint64_t)sizeof(RecordHeader) + (uint64_t)hdr.warningBytes + hdr.metallibBytes;
++            if (recLen > fileLen - off) break;
++            std::array<uint8_t, 32> k;
++            memcpy(k.data(), hdr.key, 32);
++            IndexEntry ent = {};
++            memcpy(ent.key, hdr.key, 32);
++            ent.offset = off;
++            ent.warningBytes = hdr.warningBytes;
++            ent.metallibBytes = (uint32_t)hdr.metallibBytes;
++            index_[k] = ent;
++            off += recLen;
++        }
++        scannedBytes_ = off;
++    }
++
++    void persistIndexLocked(uint64_t dataBytes) {
++        IndexHeader ih = {};
++        ih.magic = kIndexMagic;
++        ih.count = (uint32_t)index_.size();
++        ih.dataBytes = dataBytes;
++
++        std::vector<uint8_t> buf;
++        buf.resize(sizeof(IndexHeader) + index_.size() * sizeof(IndexEntry));
++        memcpy(buf.data(), &ih, sizeof ih);
++        size_t pos = sizeof ih;
++        for (const auto &kv : index_) {
++            memcpy(buf.data() + pos, &kv.second, sizeof(IndexEntry));
++            pos += sizeof(IndexEntry);
++        }
++
++        const int fd = open(listTmpPath_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++        if (fd < 0) return;
++        const bool ok = pwriteAll(fd, buf.data(), buf.size(), 0);
++        close(fd);
++        if (!ok || rename(listTmpPath_.c_str(), listPath_.c_str()) != 0) {
++            unlink(listTmpPath_.c_str());
++        }
++    }
++
++    std::string dir_;
++    std::string dataPath_;
++    std::string listPath_;
++    std::string listTmpPath_;
++    uint64_t maxBytes_;
++    mutable std::mutex mu_;
++    bool ready_ = false;
++    uint64_t scannedBytes_ = 0;
++    std::unordered_map<std::array<uint8_t, 32>, IndexEntry, KeyHash> index_;
++};
++
++}  // namespace sandboxpack
+diff --git a/SharedShaderCache.h b/SharedShaderCache.h
+index 6d0f7223ea1e0f356daa3c7c1608fa1645d5c647..9b453d1d0a13b0afe60e589f142f3773b8c7968d 100644
+--- a/SharedShaderCache.h
++++ b/SharedShaderCache.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <string>
++#include <limits.h>
+ #include <pwd.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+@@ -72,6 +73,21 @@ inline std::string writerDirectory() {
+ inline void configureShaderDiskCache(const std::string &root, bool readableByAll = false) {
+     if (root.empty()) return;
+     const std::string ir3 = root + "/ir3";
++    if (sandbox_check(getpid(), nullptr, 0) == 1) {
++        // On macOS 27, sandbox_check(SANDBOX_FILTER_PATH) requires an existing canonical path.
++        // Check ir3 if it exists, otherwise root; require both file-write-create and file-write-data
++        // so WindowServer (/private/var/tmp/NativeAdrenoMetal.cache) keeps ir3 enabled while
++        // restricted GPU sandboxes (Chromium gpu.sb, which deny file-write-data on dirs) disable cleanly.
++        struct stat stCheck = {};
++        const std::string &target = (stat(ir3.c_str(), &stCheck) == 0) ? ir3 : root;
++        char resolved[PATH_MAX];
++        const char *canon = realpath(target.c_str(), resolved) ? resolved : target.c_str();
++        if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, canon) != 0 ||
++            sandbox_check(getpid(), "file-write-data", 1 | 0x40000000, canon) != 0) {
++            setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
++            return;
++        }
++    }
+     const mode_t mode = readableByAll ? 0755 : 0700;
+     mkdir(ir3.c_str(), mode);
+     if (readableByAll) {
+@@ -81,5 +97,9 @@ inline void configureShaderDiskCache(const std::string &root, bool readableByAll
+             chmod(ir3.c_str(), 0755);
+         }
+     }
+-    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
++    if (access(ir3.c_str(), W_OK) == 0) {
++        setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
++    } else {
++        setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
++    }
+ }
+diff --git a/bridge/NativeMetalArchive.rs b/bridge/NativeMetalArchive.rs
+index 792428a25a0a197ea7501d95b6101a538062f866..6f37f114312d33fbc5ee3ef99ca6b66f1d366020 100644
+--- a/bridge/NativeMetalArchive.rs
++++ b/bridge/NativeMetalArchive.rs
+@@ -165,6 +165,59 @@ impl Registry {
+         }
+         None
+     }
++    pub fn seed_sandbox_driver_blob(&self) {
++        let Some(system) = &self.system else { return; };
++        // Serialize functions0.data / functions0.data.tmp across processes via Seatbelt-allowed functions0.list.
++        let lock_path = self.cache_root.join("functions0.list");
++        let Ok(lock_file) = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .open(&lock_path)
++        else {
++            return;
++        };
++        loop {
++            match lock_file.lock() {
++                Ok(()) => break,
++                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
++                Err(_) => return,
++            }
++        }
++        let dst = self.cache_root.join("functions0.data");
++        // Never clobber an existing non-empty app-specific functions0.data; if Turnip upgraded,
++        // Caches::seed() validates the 32-byte Vulkan header and removes a mismatched blob cleanly.
++        let local_len = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
++        if local_len == 0 {
++            let mut newest: Option<(String, std::time::SystemTime)> = None;
++            for entry in std::fs::read_dir(system.path().join(runtime_namespace())).into_iter().flatten().flatten() {
++                let name = entry.file_name();
++                let Some(name) = name.to_str() else { continue; };
++                let Some(digest) = name.strip_prefix("pipelines-") else { continue; };
++                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
++                    continue;
++                }
++                let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
++                if newest.as_ref().is_none_or(|(_, t)| mtime > *t) {
++                    newest = Some((name.to_owned(), mtime));
++                }
++            }
++            if let Some((name, _)) = newest {
++                if let Some(bytes) = system.read(&PathBuf::from(runtime_namespace()).join(&name), 128 << 20) {
++                    let tmp = self.cache_root.join("functions0.data.tmp");
++                    if std::fs::write(&tmp, &bytes).is_ok() {
++                        if std::fs::rename(&tmp, &dst).is_err() {
++                            let _ = std::fs::remove_file(&tmp);
++                        }
++                    } else {
++                        let _ = std::fs::remove_file(&tmp);
++                    }
++                }
++            }
++        }
++        let _ = lock_file.unlock();
++    }
+     pub fn seed_driver_blobs(&self) {
+         let Some(system)=&self.system else { return; };
+         let mut remaining=4;
+@@ -185,6 +238,9 @@ impl Registry {
+         }
+     }
+     fn seed(&self, name: &str) -> Option<Vec<u8>> {
++        if std::env::var_os("METAL2VULKAN_SANDBOX_METAL_CACHE").is_some_and(|v| v == "1") {
++            return None;
++        }
+         let bytes = self.read(name)?;
+         let _ = crate::cache_store::import(&self.cache_root, name, &bytes);
+         Some(bytes)
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index c3961a445c43214ae3f2857f1a13c8eb91936260..c2fc8a1eefc9ca145da379a6905acb2d55201fa4 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -162,10 +162,28 @@ pub(crate) fn open_with_worker_start(loader: &CStr, cache: &CStr, worker_start:
+         options.worker_start = worker_start.map(|start| {
+             std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
+         });
+-        let runtime_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?).join(crate::archive::runtime_namespace());
++        let sandbox_pack = std::env::var_os("METAL2VULKAN_SANDBOX_METAL_CACHE").is_some_and(|v| v == "1");
++        if sandbox_pack {
++            // Expose the exact bridge runtime ID (covering all local patches) so PackedStore
++            // auto-invalidates and reclaims functions1.data on any driver/bridge upgrade.
++            // SAFETY: called during single-threaded device open before worker threads read it.
++            unsafe {
++                std::env::set_var("METAL2VULKAN_SANDBOX_RUNTIME_ID", env!("NMB_RUNTIME_ID"));
++            }
++        }
++        let base_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?);
++        let runtime_cache = if sandbox_pack {
++            base_cache
++        } else {
++            base_cache.join(crate::archive::runtime_namespace())
++        };
+         let registry = crate::archive::Registry::new(runtime_cache.clone());
+         let t3 = timing.then(std::time::Instant::now);
+-        registry.seed_driver_blobs();
++        if sandbox_pack {
++            registry.seed_sandbox_driver_blob();
++        } else {
++            registry.seed_driver_blobs();
++        }
+         let t4 = timing.then(std::time::Instant::now);
+         options.pipeline_cache_dir = Some(runtime_cache);
+         match Device::new(&physical, options) {
+diff --git a/bridge/patches/0098-adreno-sandbox-metal-cache.patch b/bridge/patches/0098-adreno-sandbox-metal-cache.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..5394f40f455ec66a97e186bb7ca4a16a85f8efe8
+--- /dev/null
++++ b/bridge/patches/0098-adreno-sandbox-metal-cache.patch
+@@ -0,0 +1,450 @@
++Add METAL2VULKAN_SANDBOX_METAL_CACHE=1 single-directory packed cache mode
++using functions0.data(.tmp) (serialized by functions0.list flock with
++fail-closed locking and double-checked removal) for VkPipelineCache blobs
++and functions1.data (M2V2, runtime-tagged, torn-tail healing,
++upgrade-reclaiming) for translations/renders, matching Apple's Metal
++Seatbelt allowlist (Chromium gpu.sb, WebKit GPU sandbox, App Sandbox).
++
++diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
++index c713432..e72e587 100644
++--- a/crates/metal2vulkan-runtime/src/cache.rs
+++++ b/crates/metal2vulkan-runtime/src/cache.rs
++@@ -128,7 +128,284 @@ use crate::pipeline::VariantRefusal;
++ use crate::times::host_time;
++ use ash::vk;
++ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
++-use std::collections::VecDeque;
+++use std::collections::{HashMap, VecDeque};
+++
+++/// True when the frontend opened a single-level com.apple.metal/<subdir>/ cache directory
+++/// whose Seatbelt profile (Chromium gpu.sb, WebKit GPU sandbox, App Sandbox) permits only
+++/// `functions[0-9]*.data(.tmp)?` and `functions[0-9]*.list(.tmp)?` filenames.
+++fn sandbox_pack_mode() -> bool {
+++    std::env::var_os("METAL2VULKAN_SANDBOX_METAL_CACHE").is_some_and(|v| v == "1")
+++}
+++
+++/// 32-bit fingerprint of the bridge runtime ID (NMB_RUNTIME_ID) so local patches that do not
+++/// bump upstream SEMANTICS_VERSION still invalidate & reclaim stale sandbox pack entries.
+++fn sandbox_runtime_tag() -> u32 {
+++    match std::env::var("METAL2VULKAN_SANDBOX_RUNTIME_ID") {
+++        Ok(s) if !s.is_empty() => (checksum(s.as_bytes()) & 0xffff_ffff) as u32,
+++        _ => 0,
+++    }
+++}
+++
+++fn lock_ex_retry(file: &File) -> io::Result<()> {
+++    loop {
+++        match file.lock() {
+++            Ok(()) => return Ok(()),
+++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+++            Err(e) => return Err(e),
+++        }
+++    }
+++}
+++
+++fn lock_sh_retry(file: &File) -> io::Result<()> {
+++    loop {
+++        match file.lock_shared() {
+++            Ok(()) => return Ok(()),
+++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+++            Err(e) => return Err(e),
+++        }
+++    }
+++}
+++
+++/// Inter-process lock guarding `functions0.data` / `functions0.data.tmp` using the Seatbelt-allowed
+++/// `functions0.list` file (never unlinked or renamed).
+++struct SandboxBlobLock(File);
+++impl SandboxBlobLock {
+++    fn acquire(dir: &Path, exclusive: bool) -> Option<Self> {
+++        let lock_path = dir.join("functions0.list");
+++        let file = File::options()
+++            .read(true)
+++            .write(true)
+++            .create(true)
+++            .truncate(false)
+++            .open(&lock_path)
+++            .ok()?;
+++        let locked = if exclusive {
+++            lock_ex_retry(&file)
+++        } else {
+++            lock_sh_retry(&file)
+++        };
+++        locked.ok()?;
+++        Some(Self(file))
+++    }
+++}
+++impl Drop for SandboxBlobLock {
+++    fn drop(&mut self) {
+++        let _ = self.0.unlock();
+++    }
+++}
+++
+++const PACK_MAGIC: &[u8; 4] = b"M2V2";
+++const PACK_HDR_LEN: usize = 28;
+++const PACK_MAX_ENTRY: usize = 16 << 20;
+++
+++struct PackedStore {
+++    file: File,
+++    cap: u64,
+++    versions: Versions,
+++    runtime_tag: u32,
+++    index: RwLock<HashMap<String, (u64, u32)>>,
+++    scanned: AtomicU64,
+++    writer: Mutex<()>,
+++}
+++
+++impl PackedStore {
+++    fn open(root: &Path, cap: u64, versions: Versions) -> Option<Self> {
+++        let path = root.join("functions1.data");
+++        let file = File::options()
+++            .read(true)
+++            .write(true)
+++            .create(true)
+++            .truncate(false)
+++            .open(&path)
+++            .ok()?;
+++        let store = Self {
+++            file,
+++            cap: cap.max(1 << 20),
+++            versions,
+++            runtime_tag: sandbox_runtime_tag(),
+++            index: RwLock::new(HashMap::new()),
+++            scanned: AtomicU64::new(0),
+++            writer: Mutex::new(()),
+++        };
+++        let mut needs_reclaim = false;
+++        if lock_sh_retry(&store.file).is_ok() {
+++            let len = store.file.metadata().map(|m| m.len()).unwrap_or(0);
+++            store.scan_tail(0, len);
+++            let count = store
+++                .index
+++                .read()
+++                .unwrap_or_else(PoisonError::into_inner)
+++                .len();
+++            if len > 0 && count == 0 {
+++                needs_reclaim = true;
+++            }
+++            let _ = store.file.unlock();
+++        }
+++        // After a driver/runtime/version upgrade (or total corruption), reclaim 100% of dead bytes
+++        // so the 64 MiB cap never wedges permanently on stale records.
+++        if needs_reclaim && lock_ex_retry(&store.file).is_ok() {
+++            let len = store.file.metadata().map(|m| m.len()).unwrap_or(0);
+++            store.index.write().unwrap_or_else(PoisonError::into_inner).clear();
+++            store.scan_tail(0, len);
+++            let count = store
+++                .index
+++                .read()
+++                .unwrap_or_else(PoisonError::into_inner)
+++                .len();
+++            if len > 0 && count == 0 && store.file.set_len(0).is_ok() {
+++                store.scanned.store(0, Relaxed);
+++            }
+++            let _ = store.file.unlock();
+++        }
+++        Some(store)
+++    }
+++
+++    fn scan_tail(&self, start: u64, end: u64) {
+++        let mut off = start;
+++        let mut hdr = [0u8; PACK_HDR_LEN];
+++        let mut map = self.index.write().unwrap_or_else(PoisonError::into_inner);
+++        while off <= end && end - off >= PACK_HDR_LEN as u64 {
+++            if read_at(&self.file, &mut hdr, off).is_err() {
+++                break;
+++            }
+++            if &hdr[0..4] != PACK_MAGIC {
+++                break;
+++            }
+++            let rtag = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+++            let sem = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+++            let fmt = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+++            let key_len = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
+++            let val_len = u32::from_le_bytes(hdr[18..22].try_into().unwrap()) as usize;
+++            if key_len == 0 || key_len > 256 || val_len > PACK_MAX_ENTRY {
+++                break;
+++            }
+++            let rec_len = PACK_HDR_LEN as u64 + key_len as u64 + val_len as u64;
+++            if rec_len > end - off {
+++                break;
+++            }
+++            if rtag == self.runtime_tag
+++                && sem == self.versions.semantics
+++                && fmt == self.versions.format
+++            {
+++                let mut key_bytes = vec![0u8; key_len];
+++                if read_at(&self.file, &mut key_bytes, off + PACK_HDR_LEN as u64).is_ok() {
+++                    if let Ok(key) = String::from_utf8(key_bytes) {
+++                        map.insert(key, (off, val_len as u32));
+++                    }
+++                }
+++            }
+++            off += rec_len;
+++        }
+++        self.scanned.store(off, Relaxed);
+++    }
+++
+++    fn get(&self, key: &str) -> Option<Vec<u8>> {
+++        let (off, val_len) = {
+++            let map = self.index.read().unwrap_or_else(PoisonError::into_inner);
+++            *map.get(key)?
+++        };
+++        let mut hdr = [0u8; PACK_HDR_LEN];
+++        read_at(&self.file, &mut hdr, off).ok()?;
+++        if &hdr[0..4] != PACK_MAGIC {
+++            return None;
+++        }
+++        let rtag = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+++        let sem = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+++        let fmt = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+++        let key_len = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
+++        let stored_val_len = u32::from_le_bytes(hdr[18..22].try_into().unwrap());
+++        let stored_sum = u64::from_le_bytes([
+++            hdr[22], hdr[23], hdr[24], hdr[25], hdr[26], hdr[27], 0, 0,
+++        ]);
+++        if rtag != self.runtime_tag
+++            || sem != self.versions.semantics
+++            || fmt != self.versions.format
+++            || key_len != key.len()
+++            || stored_val_len != val_len
+++        {
+++            return None;
+++        }
+++        let mut body = vec![0u8; key_len + val_len as usize];
+++        read_at(&self.file, &mut body, off + PACK_HDR_LEN as u64).ok()?;
+++        if &body[..key_len] != key.as_bytes() {
+++            return None;
+++        }
+++        let calc = checksum(&body) & 0x0000_ffff_ffff_ffff;
+++        if calc != stored_sum {
+++            return None;
+++        }
+++        Some(body.split_off(key_len))
+++    }
+++
+++    fn put(&self, key: &str, bytes: &[u8]) -> bool {
+++        if key.is_empty() || key.len() > 256 || bytes.len() > PACK_MAX_ENTRY {
+++            return false;
+++        }
+++        {
+++            let map = self.index.read().unwrap_or_else(PoisonError::into_inner);
+++            if map.contains_key(key) {
+++                return true;
+++            }
+++        }
+++        let _guard = lock(&self.writer);
+++        if lock_ex_retry(&self.file).is_err() {
+++            return false;
+++        }
+++        let result = (|| -> bool {
+++            let cur_len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+++            let scanned = self.scanned.load(Relaxed);
+++            if cur_len > scanned {
+++                self.scan_tail(scanned, cur_len);
+++            }
+++            // Heal any torn/corrupt tail left by an earlier SIGKILL/OOM before appending.
+++            let mut write_base = cur_len;
+++            let valid_end = self.scanned.load(Relaxed);
+++            if valid_end < cur_len {
+++                if self.file.set_len(valid_end).is_err() {
+++                    return false;
+++                }
+++                write_base = valid_end;
+++            }
+++            {
+++                let map = self.index.read().unwrap_or_else(PoisonError::into_inner);
+++                if map.contains_key(key) {
+++                    return true;
+++                }
+++            }
+++            let rec_len = PACK_HDR_LEN as u64 + key.len() as u64 + bytes.len() as u64;
+++            if write_base > self.cap || rec_len > self.cap - write_base {
+++                return false;
+++            }
+++            let mut body = Vec::with_capacity(key.len() + bytes.len());
+++            body.extend_from_slice(key.as_bytes());
+++            body.extend_from_slice(bytes);
+++            let sum = checksum(&body) & 0x0000_ffff_ffff_ffff;
+++            let sum_bytes = sum.to_le_bytes();
+++            let mut hdr = [0u8; PACK_HDR_LEN];
+++            hdr[0..4].copy_from_slice(PACK_MAGIC);
+++            hdr[4..8].copy_from_slice(&self.runtime_tag.to_le_bytes());
+++            hdr[8..12].copy_from_slice(&self.versions.semantics.to_le_bytes());
+++            hdr[12..16].copy_from_slice(&self.versions.format.to_le_bytes());
+++            hdr[16..18].copy_from_slice(&(key.len() as u16).to_le_bytes());
+++            hdr[18..22].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+++            hdr[22..28].copy_from_slice(&sum_bytes[0..6]);
+++            if write_at(&self.file, &hdr, write_base).is_err()
+++                || write_at(&self.file, &body, write_base + PACK_HDR_LEN as u64).is_err()
+++            {
+++                let _ = self.file.set_len(write_base);
+++                return false;
+++            }
+++            self.index
+++                .write()
+++                .unwrap_or_else(PoisonError::into_inner)
+++                .insert(key.to_owned(), (write_base, bytes.len() as u32));
+++            self.scanned.store(write_base + rec_len, Relaxed);
+++            true
+++        })();
+++        let _ = self.file.unlock();
+++        result
+++    }
+++}
++ use std::fs::{self, File};
++ use std::io::{self, ErrorKind, Read, Write};
++ use std::path::{Path, PathBuf};
++@@ -244,6 +521,8 @@ pub(crate) struct Store {
++     state: Option<File>,
++     /// Whether the state file is open for writing: a read-only directory serves hits only.
++     writable: bool,
+++    /// Single-file packed store (`functions1.data`) when running under a restricted Metal sandbox.
+++    packed: Option<PackedStore>,
++     /// Held around the state file's lock, which threads sharing the file share.
++     writer: Mutex<()>,
++     /// Set while the store's removal thread runs.
++@@ -274,6 +553,27 @@ impl Store {
++         counters: Counters,
++         versions: Versions,
++     ) -> Arc<Store> {
+++        if sandbox_pack_mode() {
+++            let packed = PackedStore::open(&root, cap / 2, versions);
+++            let writable = packed.is_some();
+++            return Arc::new(Store {
+++                root,
+++                half: cap / 2,
+++                versions,
+++                state: None,
+++                writable,
+++                packed,
+++                writer: Mutex::new(()),
+++                removing: AtomicBool::new(false),
+++                young: AtomicU64::new(0),
+++                counters,
+++                removal: Mutex::new(None),
+++                #[cfg(test)]
+++                listings: AtomicUsize::new(0),
+++                #[cfg(test)]
+++                state_reads: AtomicUsize::new(0),
+++            });
+++        }
++         let _ = fs::create_dir_all(&root);
++         let path = root.join(STATE);
++         let opened = File::options()
++@@ -292,6 +592,7 @@ impl Store {
++             versions,
++             state,
++             writable,
+++            packed: None,
++             writer: Mutex::new(()),
++             removing: AtomicBool::new(false),
++             young: AtomicU64::new(0),
++@@ -366,12 +667,18 @@ impl Store {
++         file: &str,
++         decode: impl FnOnce(&[u8]) -> Option<T>,
++     ) -> Option<T> {
+++        if let Some(packed) = &self.packed {
+++            return packed.get(file).and_then(|bytes| decode(&bytes));
+++        }
++         self.lookup(file, None, decode, true)
++     }
++ 
++     /// Whether the directory holds `bytes` as `file`, reading it only where its length is
++     /// theirs; a file that differs stays.
++     pub(crate) fn holds(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
+++        if let Some(packed) = &self.packed {
+++            return packed.get(file).is_some_and(|held| held == bytes);
+++        }
++         let len = Some(bytes.len() as u64);
++         self.lookup(file, len, |held| (held == bytes).then_some(()), false)
++             .is_some()
++@@ -380,6 +687,9 @@ impl Store {
++     /// Keeps `bytes` as `file` in young. False where they were not written: more than half the
++     /// cap alone, or a failed write.
++     pub(crate) fn put(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
+++        if let Some(packed) = &self.packed {
+++            return packed.put(file, bytes);
+++        }
++         let len = bytes.len() as u64;
++         if len > self.half {
++             return false;
++@@ -811,12 +1121,27 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
++ /// process and this write, then renamed over it.
++ pub(crate) fn write_whole(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
++     static WRITES: AtomicU64 = AtomicU64::new(0);
+++    let _blob_lock = if sandbox_pack_mode() {
+++        let dir = path
+++            .parent()
+++            .ok_or_else(|| io::Error::other("sandbox blob has no parent dir"))?;
+++        Some(
+++            SandboxBlobLock::acquire(dir, true)
+++                .ok_or_else(|| io::Error::new(ErrorKind::WouldBlock, "sandbox blob lock unavailable"))?,
+++        )
+++    } else {
+++        None
+++    };
++     let mut temp = path.as_os_str().to_owned();
++-    temp.push(format!(
++-        ".{}.{}.tmp",
++-        std::process::id(),
++-        WRITES.fetch_add(1, Relaxed)
++-    ));
+++    if sandbox_pack_mode() {
+++        temp.push(".tmp");
+++    } else {
+++        temp.push(format!(
+++            ".{}.{}.tmp",
+++            std::process::id(),
+++            WRITES.fetch_add(1, Relaxed)
+++        ));
+++    }
++     let temp = PathBuf::from(temp);
++     let written = File::create(&temp)
++         .and_then(|mut file| parts.iter().try_for_each(|part| file.write_all(part)));
++@@ -1549,10 +1874,18 @@ impl Caches {
++         drop(pipelines);
++         self.made.notify_all();
++         if let (Some(dir), Some(header)) = (&self.dir, header) {
++-            let name = blob_name(&header);
++-            prune_blobs(dir, &name);
++-            let path = dir.join(name);
++-            let file = read_whole(&path, None).ok().flatten();
+++            let (path, file) = if sandbox_pack_mode() {
+++                let path = dir.join("functions0.data");
+++                let _lock = SandboxBlobLock::acquire(dir, false);
+++                let file = read_whole(&path, None).ok().flatten();
+++                (path, file)
+++            } else {
+++                let name = blob_name(&header);
+++                prune_blobs(dir, &name);
+++                let path = dir.join(name);
+++                let file = read_whole(&path, None).ok().flatten();
+++                (path, file)
+++            };
++             let data = (file.as_deref())
++                 .and_then(unframe)
++                 .filter(|data| data.starts_with(&header));
++@@ -1563,7 +1896,21 @@ impl Caches {
++                 // SAFETY: the cache is the device's, and this thread's alone.
++                 Some(seeded) => unsafe { self.take_seeded(device, seeded, counters) },
++                 None if file.is_some() => {
++-                    let _ = fs::remove_file(&path);
+++                    if sandbox_pack_mode() {
+++                        if let Some(_excl) = SandboxBlobLock::acquire(dir, true) {
+++                            let still_bad = read_whole(&path, None)
+++                                .ok()
+++                                .flatten()
+++                                .is_some_and(|cur| {
+++                                    unframe(&cur).is_none_or(|d| !d.starts_with(&header))
+++                                });
+++                            if still_bad {
+++                                let _ = fs::remove_file(&path);
+++                            }
+++                        }
+++                    } else {
+++                        let _ = fs::remove_file(&path);
+++                    }
++                 }
++                 None => {}
++             }
+diff --git a/tests/sandbox_shader_pack_test.mm b/tests/sandbox_shader_pack_test.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef90cc1843cf9d6607c7cd179d1356be1f902c09
+--- /dev/null
++++ b/tests/sandbox_shader_pack_test.mm
+@@ -0,0 +1,340 @@
++// SPDX-License-Identifier: MIT
++// Host unit test (ASan+UBSan) for SandboxShaderPack.h
++#import <Foundation/Foundation.h>
++#include "../SandboxShaderPack.h"
++
++#include <assert.h>
++#include <dirent.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/wait.h>
++
++#include <atomic>
++#include <set>
++#include <string>
++#include <vector>
++
++static void makeKey(uint32_t id, uint8_t out[32]) {
++    CC_SHA256(&id, sizeof id, out);
++}
++
++static void assertOnlyAllowedFiles(const std::string &dir) {
++    DIR *dp = opendir(dir.c_str());
++    assert(dp != nullptr);
++    std::set<std::string> allowed = {".", "..", "libraries.data", "libraries.list", "libraries.list.tmp"};
++    struct dirent *ent = nullptr;
++    while ((ent = readdir(dp)) != nullptr) {
++        std::string name(ent->d_name);
++        if (allowed.find(name) == allowed.end()) {
++            fprintf(stderr, "UNEXPECTED FILE IN SANDBOX PACK DIR: %s\n", name.c_str());
++            closedir(dp);
++            assert(false);
++        }
++    }
++    closedir(dp);
++}
++
++struct ThreadCtx {
++    sandboxpack::ShaderPackStore *store;
++    int tid;
++    std::atomic<int> *failures;
++};
++
++static void *concurrentWriter(void *arg) {
++    ThreadCtx *ctx = static_cast<ThreadCtx *>(arg);
++    for (int i = 0; i < 20; ++i) {
++        // Overlap half the keys across threads to stress duplicate write deduplication.
++        const uint32_t keyId = (i % 2 == 0) ? (uint32_t)(1000 + i) : (uint32_t)(2000 + ctx->tid * 100 + i);
++        uint8_t key[32];
++        makeKey(keyId, key);
++        std::vector<uint8_t> payload(256 + (keyId % 512), (uint8_t)(keyId & 0xFF));
++        std::string warn = (i % 3 == 0) ? ("warn-" + std::to_string(keyId)) : "";
++        if (!ctx->store->write(key, payload.data(), payload.size(), warn.data(), warn.size())) {
++            ctx->failures->fetch_add(1);
++            continue;
++        }
++        std::vector<uint8_t> got;
++        std::string gotWarn;
++        if (!ctx->store->read(key, got, gotWarn) || got != payload || gotWarn != warn) {
++            ctx->failures->fetch_add(1);
++        }
++    }
++    return nullptr;
++}
++
++int main(void) {
++    char tmpl[] = "/tmp/opd_sandbox_pack_test_XXXXXX";
++    char *dir = mkdtemp(tmpl);
++    assert(dir != nullptr);
++    std::string dirStr(dir);
++
++    // 1. Write & read round-trip + persistence across reopen
++    {
++        sandboxpack::ShaderPackStore store(dirStr);
++        assert(store.openAndLoad());
++        for (uint32_t i = 0; i < 12; ++i) {
++            uint8_t key[32];
++            makeKey(i, key);
++            std::vector<uint8_t> data(128 + i * 37, (uint8_t)(0xA0 + i));
++            std::string warn = (i % 2 == 0) ? ("warning #" + std::to_string(i)) : "";
++            assert(store.write(key, data.data(), data.size(), warn.data(), warn.size()));
++        }
++        assert(store.entryCount() == 12);
++        assertOnlyAllowedFiles(dirStr);
++    }
++
++    // Reopen fresh instance (simulates process quit & relaunch)
++    {
++        sandboxpack::ShaderPackStore store(dirStr);
++        assert(store.openAndLoad());
++        assert(store.entryCount() == 12);
++        for (uint32_t i = 0; i < 12; ++i) {
++            uint8_t key[32];
++            makeKey(i, key);
++            std::vector<uint8_t> got;
++            std::string gotWarn;
++            assert(store.read(key, got, gotWarn));
++            std::vector<uint8_t> expected(128 + i * 37, (uint8_t)(0xA0 + i));
++            std::string expectedWarn = (i % 2 == 0) ? ("warning #" + std::to_string(i)) : "";
++            assert(got == expected);
++            assert(gotWarn == expectedWarn);
++        }
++    }
++
++    // 2. Delete libraries.list -> must auto-rebuild from libraries.data
++    assert(unlink((dirStr + "/libraries.list").c_str()) == 0);
++    {
++        sandboxpack::ShaderPackStore store(dirStr);
++        assert(store.openAndLoad());
++        assert(store.entryCount() == 12);
++        uint8_t key[32];
++        makeKey(7, key);
++        std::vector<uint8_t> got;
++        std::string gotWarn;
++        assert(store.read(key, got, gotWarn));
++        assert(got.size() == 128 + 7 * 37);
++    }
++
++    // 3. 8-thread concurrent write + read stress
++    {
++        sandboxpack::ShaderPackStore store(dirStr);
++        assert(store.openAndLoad());
++        std::atomic<int> failures{0};
++        pthread_t th[8];
++        ThreadCtx ctx[8];
++        for (int t = 0; t < 8; ++t) {
++            ctx[t] = {&store, t, &failures};
++            assert(pthread_create(&th[t], nullptr, concurrentWriter, &ctx[t]) == 0);
++        }
++        for (int t = 0; t < 8; ++t) pthread_join(th[t], nullptr);
++        assert(failures.load() == 0);
++        assertOnlyAllowedFiles(dirStr);
++    }
++
++    // 4. Truncated/corrupt tail recovery + SHA-256 tamper rejection
++    {
++        int fd = open((dirStr + "/libraries.data").c_str(), O_RDWR | O_APPEND);
++        assert(fd >= 0);
++        const char garbage[23] = "partial-torn-write-123";
++        assert(write(fd, garbage, sizeof garbage) == sizeof garbage);
++        close(fd);
++        // Remove list so reopen scans full data including torn tail
++        unlink((dirStr + "/libraries.list").c_str());
++
++        sandboxpack::ShaderPackStore store(dirStr);
++        assert(store.openAndLoad());
++        uint8_t key[32];
++        makeKey(5, key);
++        std::vector<uint8_t> got;
++        std::string gotWarn;
++        assert(store.read(key, got, gotWarn));
++    }
++
++    // Flip 1 byte in record #0 payload -> SHA-256 must reject it!
++    {
++        int fd = open((dirStr + "/libraries.data").c_str(), O_RDWR);
++        assert(fd >= 0);
++        uint8_t b = 0;
++        assert(pread(fd, &b, 1, sizeof(sandboxpack::RecordHeader) + 2) == 1);
++        b ^= 0xFF;
++        assert(pwrite(fd, &b, 1, sizeof(sandboxpack::RecordHeader) + 2) == 1);
++        close(fd);
++
++        sandboxpack::ShaderPackStore store(dirStr);
++        assert(store.openAndLoad());
++        uint8_t key0[32], key1[32];
++        makeKey(0, key0);
++        makeKey(1, key1);
++        std::vector<uint8_t> got;
++        std::string gotWarn;
++        assert(!store.read(key0, got, gotWarn));  // corrupted -> MUST reject
++        assert(store.read(key1, got, gotWarn));   // intact -> MUST pass
++    }
++
++    // 5. Size cap enforcement
++    {
++        char capTmpl[] = "/tmp/opd_sandbox_pack_cap_XXXXXX";
++        char *capDir = mkdtemp(capTmpl);
++        assert(capDir != nullptr);
++        sandboxpack::ShaderPackStore smallStore(capDir, 1024);
++        assert(smallStore.openAndLoad());
++        uint8_t k1[32], k2[32];
++        makeKey(101, k1);
++        makeKey(102, k2);
++        std::vector<uint8_t> chunk(600, 0x42);
++        assert(smallStore.write(k1, chunk.data(), chunk.size(), nullptr, 0));
++        assert(!smallStore.write(k2, chunk.data(), chunk.size(), nullptr, 0));  // exceeds 1024B cap
++        unlink((std::string(capDir) + "/libraries.data").c_str());
++        unlink((std::string(capDir) + "/libraries.list").c_str());
++        rmdir(capDir);
++    }
++
++    // 6. Post-torn-tail write MUST heal (truncate) garbage tail and survive reopen without libraries.list!
++    {
++        char healTmpl[] = "/tmp/opd_sandbox_pack_heal_XXXXXX";
++        char *healDir = mkdtemp(healTmpl);
++        assert(healDir != nullptr);
++        std::string hdir(healDir);
++        uint8_t kPre[32], kPost[32];
++        makeKey(7001, kPre);
++        makeKey(7002, kPost);
++        std::vector<uint8_t> dPre(300, 0x11), dPost(450, 0x22);
++        {
++            sandboxpack::ShaderPackStore s(hdir);
++            assert(s.openAndLoad());
++            assert(s.write(kPre, dPre.data(), dPre.size(), nullptr, 0));
++        }
++        // Simulate SIGKILL mid-write leaving 37 bytes of torn garbage at EOF
++        int fd = open((hdir + "/libraries.data").c_str(), O_RDWR | O_APPEND);
++        assert(fd >= 0);
++        const char garbage[37] = "torn-mid-record-crash-garbage-123456";
++        assert(write(fd, garbage, sizeof garbage) == sizeof garbage);
++        close(fd);
++        unlink((hdir + "/libraries.list").c_str());
++
++        // Reopen, write new key kPost (must truncate garbage before appending!)
++        {
++            sandboxpack::ShaderPackStore s(hdir);
++            assert(s.openAndLoad());
++            assert(s.write(kPost, dPost.data(), dPost.size(), "post-heal", 9));
++        }
++        // Delete libraries.list again -> reopen MUST scan libraries.data and find BOTH kPre and kPost!
++        unlink((hdir + "/libraries.list").c_str());
++        {
++            sandboxpack::ShaderPackStore s(hdir);
++            assert(s.openAndLoad());
++            assert(s.entryCount() == 2);
++            std::vector<uint8_t> g1, g2;
++            std::string w1, w2;
++            assert(s.read(kPre, g1, w1) && g1 == dPre);
++            assert(s.read(kPost, g2, w2) && g2 == dPost && w2 == "post-heal");
++        }
++        assertOnlyAllowedFiles(hdir);
++        unlink((hdir + "/libraries.data").c_str());
++        unlink((hdir + "/libraries.list").c_str());
++        rmdir(hdir.c_str());
++    }
++
++    // 7. Integer-overflow corrupt RecordHeader & IndexEntry rejection
++    {
++        char ovfTmpl[] = "/tmp/opd_sandbox_pack_ovf_XXXXXX";
++        char *ovfDir = mkdtemp(ovfTmpl);
++        assert(ovfDir != nullptr);
++        std::string odir(ovfDir);
++        sandboxpack::RecordHeader badHdr = {};
++        badHdr.magic = sandboxpack::kDataMagic;
++        badHdr.warningBytes = 16;
++        badHdr.metallibBytes = UINT64_MAX - 8;  // would wrap if added naively!
++        int fd = open((odir + "/libraries.data").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
++        assert(fd >= 0);
++        assert(write(fd, &badHdr, sizeof badHdr) == sizeof badHdr);
++        close(fd);
++
++        sandboxpack::IndexHeader badIh = {sandboxpack::kIndexMagic, 1, sizeof badHdr};
++        sandboxpack::IndexEntry badEnt = {};
++        badEnt.offset = UINT64_MAX - 16;  // would wrap if added naively!
++        badEnt.warningBytes = 4;
++        badEnt.metallibBytes = 32;
++        fd = open((odir + "/libraries.list").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
++        assert(fd >= 0);
++        assert(write(fd, &badIh, sizeof badIh) == sizeof badIh);
++        assert(write(fd, &badEnt, sizeof badEnt) == sizeof badEnt);
++        close(fd);
++
++        sandboxpack::ShaderPackStore s(odir);
++        assert(s.openAndLoad());
++        assert(s.entryCount() == 0);
++        // Writing a valid key after corrupt RecordHeader+IndexEntry must heal (truncate to 0) and survive reopen.
++        uint8_t kGood[32];
++        makeKey(8001, kGood);
++        std::vector<uint8_t> dGood(128, 0x5A);
++        assert(s.write(kGood, dGood.data(), dGood.size(), nullptr, 0));
++        unlink((odir + "/libraries.list").c_str());
++        sandboxpack::ShaderPackStore s2(odir);
++        assert(s2.openAndLoad());
++        assert(s2.entryCount() == 1);
++        std::vector<uint8_t> gotGood;
++        std::string wGood;
++        assert(s2.read(kGood, gotGood, wGood) && gotGood == dGood);
++        unlink((odir + "/libraries.data").c_str());
++        unlink((odir + "/libraries.list").c_str());
++        rmdir(odir.c_str());
++    }
++
++    // 8. Multi-process fork() concurrent writer stress (4 child processes)
++    {
++        char mpTmpl[] = "/tmp/opd_sandbox_pack_mp_XXXXXX";
++        char *mpDir = mkdtemp(mpTmpl);
++        assert(mpDir != nullptr);
++        std::string mdir(mpDir);
++        pid_t kids[4];
++        for (int p = 0; p < 4; ++p) {
++            pid_t pid = fork();
++            assert(pid >= 0);
++            if (pid == 0) {
++                sandboxpack::ShaderPackStore s(mdir);
++                if (!s.openAndLoad()) _exit(10);
++                for (int i = 0; i < 15; ++i) {
++                    uint32_t id = (i % 3 == 0) ? (uint32_t)(9000 + i) : (uint32_t)(9100 + p * 50 + i);
++                    uint8_t k[32];
++                    makeKey(id, k);
++                    std::vector<uint8_t> buf(192 + (id % 256), (uint8_t)(id & 0xFF));
++                    if (!s.write(k, buf.data(), buf.size(), nullptr, 0)) _exit(11);
++                }
++                _exit(0);
++            }
++            kids[p] = pid;
++        }
++        for (int p = 0; p < 4; ++p) {
++            int st = 0;
++            assert(waitpid(kids[p], &st, 0) == kids[p]);
++            assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
++        }
++        unlink((mdir + "/libraries.list").c_str());
++        sandboxpack::ShaderPackStore verify(mdir);
++        assert(verify.openAndLoad());
++        for (int p = 0; p < 4; ++p) {
++            for (int i = 0; i < 15; ++i) {
++                uint32_t id = (i % 3 == 0) ? (uint32_t)(9000 + i) : (uint32_t)(9100 + p * 50 + i);
++                uint8_t k[32];
++                makeKey(id, k);
++                std::vector<uint8_t> got;
++                std::string w;
++                std::vector<uint8_t> exp(192 + (id % 256), (uint8_t)(id & 0xFF));
++                assert(verify.read(k, got, w) && got == exp);
++            }
++        }
++        assertOnlyAllowedFiles(mdir);
++        unlink((mdir + "/libraries.data").c_str());
++        unlink((mdir + "/libraries.list").c_str());
++        rmdir(mdir.c_str());
++    }
++
++    // Cleanup
++    unlink((dirStr + "/libraries.data").c_str());
++    unlink((dirStr + "/libraries.list").c_str());
++    rmdir(dirStr.c_str());
++    printf("PASS: sandbox_shader_pack_test (8/8 suites, ASan+UBSan, 8T+4proc, torn-tail heal, u64-ovf, SHA256, allowlist)\n");
++    return 0;
++}

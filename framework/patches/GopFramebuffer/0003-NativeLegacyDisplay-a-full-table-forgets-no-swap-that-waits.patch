@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 09:52:03 +0800
+Subject: [PATCH] NativeLegacyDisplay: a full table forgets no swap that waits
+
+With all eight places taken the oldest entry went, and that can be the head of
+the family's queue: the panel's long copy in front, a client that submits and
+takes back the swap behind it, and nothing was ever shown again. Now the oldest
+of those that neither wait in the queue nor are being copied or shown goes; if
+all are in use, the new swap is refused.
+
+A swap at the address of one that was taken back during its copy also took the
+end of that copy for its own. The old copy now ends for nobody.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp    | 23 +++++++++++++++++------
+ Test/check-dropped-swap.py | 26 +++++++++++++++++++++++++-
+ Test/check-scaled-swap.py  |  2 +-
+ 3 files changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index c221bdeaa6ed9112680d6653ec0e251546b2031f..0f8648de0c364189db0f0d410a787d618375fba4 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -523,13 +523,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             }
+         }
+     }
+-    void addValidated(const OriginalLegacySwapRequest *request) {
++    // A swap that waits in the family's queue, or one that is being copied, shown or waited for.
++    bool inUse(const OriginalLegacySwapRequest *request) {
++        for(const OriginalLegacySwapRequest *r=pendingSwapRequest();r;r=queuedAfter(r))if(r==request)return true;
++        return request==gpuRequest || request==latchRequest || request==stagedRequest || request==fenceFor;
++    }
++    // false: no place for it, all of them are in use. A forgotten one would never be shown, nor anything behind it.
++    bool addValidated(const OriginalLegacySwapRequest *request) {
+         removeValidated(request);   // there still, if the family took away an earlier swap that lay at this address
++        if(request==gpuRequest)gpuRetired=true;   // that one is being copied: the end of its copy is not this one's
+         const uint64_t us=nowUs(),mt=mach_absolute_time();
+-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}
+-        // Full: of swaps the family took away before their turn. The oldest goes, not one that still waits.
+-        unsigned old=0;for(unsigned i=1;i<8;++i)if(validatedAt[i]<validatedAt[old])old=i;
+-        validated[old]=request;validatedAt[old]=us;validatedAtMach[old]=mt;traceRequestIds[old]=0;
++        unsigned at=0;
++        while(at<8 && validated[at])++at;
++        // Full: of swaps the family took away before their turn, which it does not tell. The oldest of those goes.
++        if(at==8)for(unsigned i=0;i<8;++i)if(!inUse(validated[i]) && (at==8 || validatedAt[i]<validatedAt[at]))at=i;
++        if(at==8)return false;
++        validated[at]=request;validatedAt[at]=us;validatedAtMach[at]=mt;traceRequestIds[at]=0;
++        return true;
+     }
+     const OriginalLegacySwapRequest *gpuRequest=nullptr;
+     uint64_t gpuTraceRequest=0;
+@@ -2118,7 +2128,8 @@ public:
+ #endif
+             if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
+             else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+-            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
++            if(addValidated(request)){stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
++            else accepted=false;}
+         else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+diff --git a/Test/check-dropped-swap.py b/Test/check-dropped-swap.py
+index 0aa7de5039db3266e7570afb18ee71d99ae29556..9ceb68381348fb8d9f5533310fa8307c06c98938 100644
+--- a/Test/check-dropped-swap.py
++++ b/Test/check-dropped-swap.py
+@@ -39,6 +39,7 @@ harness = r'''
+ #include <functional>
+ #include <map>
+ #include <string>
++#include <type_traits>
+ #include <utility>
+ #include <vector>
+ typedef int IOReturn, boolean_t; typedef uint32_t UInt32, IOOptionBits; typedef uint64_t addr64_t, IOByteCount, vm_size_t; typedef void *task_t;
+@@ -206,6 +207,7 @@ static void begin(uint32_t seed) {
+     D->clients = any(2) ? D : nullptr;
+     for (Surface &s : gSurfaces) { s.memory.bytes.assign(W * H * 4, uint8_t(&s - gSurfaces)); s.memory.wired = 0; s.memory.pa = 0x100000000ull + 0x1000000ull * unsigned(&s - gSurfaces); }
+ }
++template <typename T> static bool taken(T *d, const Request *r) { if constexpr (std::is_void_v<decltype(d->addValidated(r))>) { d->addValidated(r); return true; } else return d->addValidated(r); }
+ static Request *submit(int surface) {            // -1: a blank one. The compositor draws, submits, and the family kicks
+     Request *r = gFree.back(); gFree.pop_back();
+     memset(r->raw, 0, sizeof r->raw); r->number = ++gNumber;
+@@ -214,7 +216,8 @@ static Request *submit(int surface) {            // -1: a blank one. The composi
+         memcpy(r->raw + kRequestSurfaces, &s, 8); memcpy(r->raw + kRequestRect0, full, 16); memcpy(r->raw + kRequestRect1, full, 16);
+         gDraws.push_back((gDraws.empty() || gDraws.back() < gNow ? gNow : gDraws.back()) + any(12) * 1000000ull); ++gSubmitted;
+     }
+-    D->addValidated(r); D->stat(0); D->note(1, -1, r);
++    if (!taken(D, r)) { giveBack(r); --gNumber; return nullptr; }     // refused: the family gives the client an error
++    D->stat(0); D->note(1, -1, r);
+     D->queue.push_back(r); D->kickSwapQueue();
+     return r;
+ }
+@@ -257,6 +260,27 @@ int main(int argc, char **argv) {
+         begin(seed); submit(0); run(4000000); D->busy = true; run(40000000); D->busy = false; quiet("the head, refused once", seed);
+         if (gDone.size() != gNumber) { printf("FAIL the head, refused once, seed %u: %zu of %u\n", seed, gDone.size(), gNumber); exit(1); }
+     }
++    // The head waits for a long copy while the client submits and takes back the one behind it, each at another address: the head stays known.
++    for (uint32_t seed = 1; seed < 200; ++seed) {
++        begin(seed); D->directOn = false; gCopies = true; gCopyFails = false; gEarly = seed & 1; gReuse = false;
++        Request *copied = submit(0); gCopyEnds = gNow + 100000000; const bool gone = !gEarly && seed & 2; if (gone) cancel(0);
++        Request *head = submit(1);
++        for (int i = 0; i < 9; ++i) { run(9000000); submit(2); if (!cancel(D->queue.size() - 1)) abort(); }
++        if (!D->isValidated(head) || (gone && !D->isValidated(copied))) { printf("FAIL the waiting head, or the one that is copied, is forgotten, seed %u\n", seed); exit(1); }
++        run(60000000); if (gDone.count(2) != 1) { printf("FAIL the waiting head, seed %u: never done\n", seed); exit(1); }
++        quiet("the one behind the head taken back, again and again", seed, false);
++        // Eight that wait: there is no place for a ninth, and none of them pays for it.
++        begin(seed); D->directOn = false; gCopies = true; gCopyFails = false; gEarly = 0; gReuse = false;
++        submit(0); gCopyEnds = gNow + 100000000; for (int i = 0; i < 7; ++i) submit(1);
++        if (submit(2)) { puts("FAIL a ninth is taken"); exit(1); }
++        run(200000000); quiet("eight that wait", seed); if (gDone.size() != 10) { puts("FAIL eight that wait: not every one is done"); exit(1); }
++        // The one that is being copied is taken back, and the next one lies at its address: it is copied itself before it is done.
++        begin(seed); D->directOn = false; gCopies = true; gCopyFails = false; gEarly = 0; gReuse = true;
++        Request *old = submit(0); cancel(0); if (submit(1) != old) abort();
++        run(3500000); if (gDone.count(2) || !gCopyEnds) { printf("FAIL the same address: done by another one's copy, seed %u\n", seed); exit(1); }
++        run(3000000); if (gDone.count(2) != 1) { printf("FAIL the same address, seed %u: not done\n", seed); exit(1); }
++        quiet("the same address", seed);
++    }
+     // Retirement switched off by the boot arguments: the first frame stays, as before.
+     begin(1); D->directOn = false; gCopies = false; gRetirement = 0; submit(0); run(50000000); submit(1); run(50000000);
+     if (!D->transferred || D->queue.size() != 2) { puts("FAIL retirement off: the first frame does not stay"); return 1; }
+diff --git a/Test/check-scaled-swap.py b/Test/check-scaled-swap.py
+index 85aae6b5749d6598a390a561580e47b542d33c7b..e7d0f7744eef1c0ffa6e530330e3aa49c22cf90c 100644
+--- a/Test/check-scaled-swap.py
++++ b/Test/check-scaled-swap.py
+@@ -249,7 +249,7 @@ struct Display {
+         for (auto *e : validated) if (e && e == r) return true;
+         return false;
+     }
+-    void addValidated(const OriginalLegacySwapRequest *r) { validated[0] = r; }
++    bool addValidated(const OriginalLegacySwapRequest *r) { validated[0] = r; return true; }
+     void removeValidated(const OriginalLegacySwapRequest *r) { if (validated[0] == r) validated[0] = nullptr; }
+     unsigned validatedCount() const { return validated[0] ? 1u : 0u; }
+     void stat(unsigned i) { ++native_legacy_swapstat[i]; }

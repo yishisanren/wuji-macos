@@ -1,0 +1,763 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:29:09 +0800
+Subject: [PATCH] metal: a stitchable function answers returnType and arguments
+ (0104)
+
+Core Image compares what the function object says of a kernel it compiled
+with its own front end's reading, and raised for every general kernel
+(Photo Booth's effects).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm                  |  61 +++
+ bridge/NativeMetalLibrary.rs                  |   7 +-
+ bridge/NativeMetalObjects.h                   |   3 +
+ bridge/NativeMetalObjects.rs                  |  43 +-
+ bridge/dawn_metal_selectors_host.mm           |   1 +
+ bridge/m48_wave1_host.mm                      |   1 +
+ ...0104-translator-stitchable-signature.patch | 509 ++++++++++++++++++
+ bridge/surface_use_cmdbuf_host.mm             |   1 +
+ 8 files changed, 624 insertions(+), 2 deletions(-)
+ create mode 100644 bridge/patches/0104-translator-stitchable-signature.patch
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 10b7efef878398bead5836c5e22ffe4036eec349..ca6b08a1f7776ba5e4d68bb82aa89ea7345fae07 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2211,8 +2211,44 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
+ - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
+                                     error:(NSError **)error;
+ @end
++// What a stitchable function takes and returns (NBFunction's returnType and arguments), as nmb_function_stitchable_signature says.
++@interface NBStitchedType : MTLType
++@property(nonatomic) MTLDataType spelled;
++@end
++@implementation NBStitchedType
++- (MTLDataType)dataType {return _spelled;}
++@end
++@interface NBStitchedStruct : MTLStructType
++@property(nonatomic,copy) NSString *typeName;
++@end
++@implementation NBStitchedStruct
++- (MTLDataType)dataType {return MTLDataTypeStruct;}
++- (NSArray<MTLStructMember *> *)members {return @[];}
++- (MTLStructMember *)memberByName:(NSString *)name {return nil;}
++@end
++static MTLType *stitchedType(NSDictionary *json) {
++ const MTLDataType spelled=(MTLDataType)[json[@"dataType"] unsignedIntegerValue];
++ if(spelled!=MTLDataTypeStruct){NBStitchedType *type=[NBStitchedType new];type.spelled=spelled;return type;}
++ NBStitchedStruct *type=[NBStitchedStruct new];type.typeName=json[@"typeName"];return type;
++}
++@interface NBStitchedArgument : MTLArgument
++@property(nonatomic,copy) NSString *spelledName;
++@property(nonatomic) NSUInteger position;
++@property(nonatomic,strong) MTLType *dataTypeDescription;
++@end
++@implementation NBStitchedArgument
++- (NSString *)name {return _spelledName;}
++// Metal's two private binding types here, as macOS 27.4 answers them: 29 for a struct, 18 for any other value.
++- (MTLArgumentType)type {return (MTLArgumentType)(_dataTypeDescription.dataType==MTLDataTypeStruct?29:18);}
++- (MTLBindingAccess)access {return (MTLBindingAccess)0;}
++- (NSUInteger)index {return _position;}
++- (BOOL)isActive {return YES;}
++- (BOOL)isUsed {return YES;}
++- (BOOL)isArgument {return YES;}
++@end
+ @interface NBFunction : NBObject
+ @property(nonatomic) NmbFunction *handle;
++@property(nonatomic,strong) NSDictionary *stitchable;   // what returnType and arguments answer from, read once (empty: not stitchable)
+ @property(nonatomic,copy) NSString *sourceName;
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLFunctionType functionType;
+@@ -2255,7 +2291,32 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length)
+  }
+ }
+ static id<MTLArgumentEncoder> nbArgumentEncoder(NmbArgumentLayout *layout);
++static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what);
+ @implementation NBFunction
++// _MTLFunction's private returnType and arguments, answered for a stitchable function (nil for any other). Core Image compares what
++// they say of a kernel it compiled with what its own front end made of it: a float2 result is a warp, a coreimage::Sampler among the
++// arguments a general kernel, any other a colour one. With neither every kernel read as a colour one and it raised "CIKernel type
++// reflection is not consistent across Metal (2) and FOSL (1)" (Photo Booth's fishEye).
++- (NSDictionary *)stitchableSignature {
++ @synchronized(self) {
++  if(!_stitchable)_stitchable=(_handle && _functionType==MTLFunctionTypeVisible?
++      reflectionJSON(nmb_function_stitchable_signature(_handle),"stitchable function"):nil)?:@{};
++  return _stitchable;
++ }
++}
++- (MTLType *)returnType {
++ NSDictionary *returns=[self stitchableSignature][@"returns"];
++ return returns?stitchedType(returns):nil;
++}
++- (NSArray *)arguments {
++ NSArray *values=[self stitchableSignature][@"arguments"];if(!values)return nil;
++ NSMutableArray *arguments=[NSMutableArray arrayWithCapacity:values.count];
++ for(NSDictionary *value in values) {
++  NBStitchedArgument *argument=[NBStitchedArgument new];argument.spelledName=value[@"name"];argument.position=arguments.count;
++  argument.dataTypeDescription=stitchedType(value);[arguments addObject:argument];
++ }
++ return arguments;
++}
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index {
+  if(!_handle)return nil;
+  return nbArgumentEncoder(nmb_argument_layout(_handle,index));
+diff --git a/bridge/NativeMetalLibrary.rs b/bridge/NativeMetalLibrary.rs
+index 6c2533db7511ef99f7fe22a1f8017a06038ab3cb..057b2764426a65d581a32ebbc83ba1b66ba37eef 100644
+--- a/bridge/NativeMetalLibrary.rs
++++ b/bridge/NativeMetalLibrary.rs
+@@ -6,7 +6,7 @@ use metal2vulkan::error::Error;
+ use metal2vulkan::library::{FunctionConstantValues, Library as AirLibrary};
+ use metal2vulkan::metal::{FunctionType, PatchType};
+ use metal2vulkan::pipeline::{FunctionDescriptor, LinkedFunction};
+-use metal2vulkan::reflection::{Attribute, FunctionConstant, FunctionProperties};
++use metal2vulkan::reflection::{Attribute, FunctionConstant, FunctionProperties, StitchableSignature};
+ use std::collections::BTreeMap;
+ use std::sync::OnceLock;
+ 
+@@ -113,6 +113,11 @@ impl Function {
+             .map(|p| p.stage_input_attributes().map(<[Attribute]>::to_vec))
+     }
+ 
++    /// What a stitchable function takes and returns; `None` for any other.
++    pub fn stitchable_signature(&self) -> Result<Option<StitchableSignature>, Error> {
++        self.descriptor.function.stitchable_signature(&Budget::standard())
++    }
++
+     pub fn function_constants_dictionary(
+         &self,
+     ) -> Result<BTreeMap<String, FunctionConstant>, Error> {
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 1e07257f22d3b3774fefd8b00c22c19e8a5abe8e..e6034052a3fce5a75b9b65592d9f9ee0c2ebc9c8 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -363,6 +363,9 @@ void nmb_render_pipeline_release(NmbRenderPipeline *);
+ typedef struct NmbReflection NmbReflection;
+ NmbReflection *nmb_render_pipeline_reflection(const struct NmbRenderPipelineDescriptor *);
+ NmbReflection *nmb_compute_pipeline_reflection(const struct NmbComputePipelineDescriptor *);
++// What a [[stitchable]] function takes and returns: {"returns":{"dataType":6},"arguments":[{"dataType":1,"name":"image",
++// "typeName":"coreimage::Sampler"},...]}, a struct by its type's name; {} for any other function. Null: refused.
++NmbReflection *nmb_function_stitchable_signature(const NmbFunction *);
+ const char *nmb_reflection_json(const NmbReflection *);
+ void nmb_reflection_release(NmbReflection *);
+ 
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index d9f9f4fc93e5c94d65dc83099fad5abc941c0225..ac37be11119831e09f236ac360a4048b96120f90 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2173,7 +2173,7 @@ pub extern "C" fn nmb_render_pipeline_release(pipeline: *mut NmbRenderPipeline)
+ pub struct NmbReflection(std::ffi::CString);
+ 
+ mod reflection_json {
+-    use metal2vulkan::reflection::{ArrayType, Binding, PointerType, StructType, TextureReferenceType};
++    use metal2vulkan::reflection::{ArrayType, Binding, PointerType, StitchableSignature, StitchedValue, StructType, TextureReferenceType};
+     use std::fmt::Write;
+ 
+     fn string(out: &mut String, s: &str) {
+@@ -2301,6 +2301,37 @@ mod reflection_json {
+         }
+         out.push(']');
+     }
++
++    fn stitched(out: &mut String, v: &StitchedValue) {
++        let _ = write!(out, "{{\"dataType\":{}", v.data_type.map_or(0, |t| t.as_raw()));
++        for (key, text) in [("name", &v.name), ("typeName", &v.struct_name)] {
++            if let Some(text) = text {
++                let _ = write!(out, ",\"{key}\":");
++                string(out, text);
++            }
++        }
++        out.push('}');
++    }
++
++    /// `{"returns":value,"arguments":[value,...]}`, without `returns` for a void function; `{}` for no signature.
++    pub(super) fn signature(signature: Option<&StitchableSignature>) -> String {
++        let Some(s) = signature else { return "{}".into() };
++        let mut out = String::from("{");
++        if let Some(r) = &s.result {
++            out.push_str("\"returns\":");
++            stitched(&mut out, r);
++            out.push(',');
++        }
++        out.push_str("\"arguments\":[");
++        for (i, a) in s.arguments.iter().enumerate() {
++            if i > 0 {
++                out.push(',');
++            }
++            stitched(&mut out, a);
++        }
++        out.push_str("]}");
++        out
++    }
+ }
+ 
+ fn reflection_handle(json: String) -> Result<*mut NmbReflection, String> {
+@@ -2335,6 +2366,16 @@ pub extern "C" fn nmb_compute_pipeline_reflection(descriptor: *const NmbComputeP
+     })
+ }
+ 
++/// What a stitchable function takes and returns: `{"returns":{"dataType":6},"arguments":[{"dataType":1,"name":"image",
++/// "typeName":"coreimage::Sampler"},...]}`; `{}` for any other function.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_function_stitchable_signature(function: *const NmbFunction) -> *mut NmbReflection {
++    guard(std::ptr::null_mut(), || {
++        let signature = get(function)?.0.stitchable_signature().map_err(e("stitchable signature"))?;
++        reflection_handle(reflection_json::signature(signature.as_ref()))
++    })
++}
++
+ /// The reflection's JSON, valid until its release.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_reflection_json(reflection: *const NmbReflection) -> *const c_char {
+diff --git a/bridge/dawn_metal_selectors_host.mm b/bridge/dawn_metal_selectors_host.mm
+index 927e9f660d34277b2472e265b1ea7f6325b11851..afa7d51680a348f324ade5c7232074d99a374e53 100644
+--- a/bridge/dawn_metal_selectors_host.mm
++++ b/bridge/dawn_metal_selectors_host.mm
+@@ -332,6 +332,7 @@ NmbFunction *nmb_function_new_required_constants(NmbLibrary *, const char *, uin
+ NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *, const struct NmbConstant *, uint32_t) { return nullptr; }
+ void nmb_function_release(NmbFunction *) {}
+ uint64_t nmb_function_type(const NmbFunction *) { return 0; }
++NmbReflection *nmb_function_stitchable_signature(const NmbFunction *) { return nullptr; }
+ uint64_t nmb_function_patch_type(const NmbFunction *) { return 0; }
+ int64_t nmb_function_patch_control_point_count(const NmbFunction *) { return 0; }
+ bool nmb_function_set_specialized_name(NmbFunction *, const char *) { return true; }
+diff --git a/bridge/m48_wave1_host.mm b/bridge/m48_wave1_host.mm
+index 041a770354a74de3ccc769a20fc3820e0cb135d5..71177ef6523557408e0d02c788622d3f4d130c73 100644
+--- a/bridge/m48_wave1_host.mm
++++ b/bridge/m48_wave1_host.mm
+@@ -348,6 +348,7 @@ NmbFunction *nmb_function_new_required_constants(NmbLibrary *, const char *, uin
+ NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *, const struct NmbConstant *, uint32_t) { return nullptr; }
+ void nmb_function_release(NmbFunction *) {}
+ uint64_t nmb_function_type(const NmbFunction *) { return 0; }
++NmbReflection *nmb_function_stitchable_signature(const NmbFunction *) { return nullptr; }
+ uint64_t nmb_function_patch_type(const NmbFunction *) { return 0; }
+ int64_t nmb_function_patch_control_point_count(const NmbFunction *) { return 0; }
+ bool nmb_function_set_specialized_name(NmbFunction *, const char *) { return true; }
+diff --git a/bridge/patches/0104-translator-stitchable-signature.patch b/bridge/patches/0104-translator-stitchable-signature.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..691527b22efb3d0942437b24df9202fbda8f9908
+--- /dev/null
++++ b/bridge/patches/0104-translator-stitchable-signature.patch
+@@ -0,0 +1,509 @@
++A stitchable function's signature, for the function object Core Image asks:
++
++- `metal2vulkan-air` keeps what each `air.stitching_type` descriptor names (a scalar, vector or
++  matrix as MSL spells it, a struct by its name), which it only checked to be a node before. A
++  descriptor of another shape names nothing and is still not refused.
++- `metal2vulkan`'s `Function::stitchable_signature` answers the result's and each argument's
++  `MTLDataType`, name and struct name from it; `None` for any other function.
++
++diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
++index 02b261e..12845fe 100644
++--- a/crates/metal2vulkan-air/src/abi/mod.rs
+++++ b/crates/metal2vulkan-air/src/abi/mod.rs
++@@ -1264,12 +1264,14 @@ pub struct VisibleOutput {
++ }
++ 
++ /// `air.stitching_info` of a `[[stitchable]]` function: how a stitching graph passes its values.
++-/// Only the structure and the helper functions are decoded; the MSL type descriptors are not
++-/// (no translation reads them).
+++/// The structure and the helper functions are decoded; of the MSL type descriptors, which no
+++/// translation reads, only what they name ([`StitchedType`]).
++ #[derive(Clone, Debug, PartialEq, Eq)]
++ pub struct Stitching {
++     /// The return value's stitching type (`None`: a `void` function).
++     pub result: Option<StitchingType>,
+++    /// The return value's MSL type (`None`: a `void` function).
+++    pub result_type: Option<StitchedType>,
++     /// One per stitched argument, in order.
++     pub arguments: Vec<StitchingArgument>,
++ }
++@@ -1279,10 +1281,23 @@ pub struct Stitching {
++ pub struct StitchingArgument {
++     /// The argument's `air.stitching_type`.
++     pub ty: StitchingType,
+++    /// The argument's MSL type.
+++    pub msl_type: StitchedType,
++     /// The argument's name, for diagnostics.
++     pub name: Option<DiagName>,
++ }
++ 
+++/// The MSL type a stitching type's descriptor names.
+++#[derive(Clone, Debug, PartialEq, Eq)]
+++pub struct StitchedType {
+++    /// A scalar, vector or matrix as MSL spells it (`float4`, `float4x4`), a struct by its name
+++    /// (`coreimage::Sampler`), another type by its descriptor's (`texture_2d`), and an empty name
+++    /// for a descriptor of a shape not seen.
+++    pub name: DiagName,
+++    /// `air.struct_type`.
+++    pub is_struct: bool,
+++}
+++
++ /// One `air.stitching_type`: the four helper-function operands in metadata order (`None`: a
++ /// `null` operand). Their roles are not established; they are recorded, not interpreted.
++ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
++index af47cf5..3a76d30 100644
++--- a/crates/metal2vulkan-air/src/abi/tests.rs
+++++ b/crates/metal2vulkan-air/src/abi/tests.rs
++@@ -3631,6 +3631,12 @@ fn visible_functions_decode() {
++     assert_eq!(stitching.arguments.len(), 2);
++     assert_eq!(stitching.arguments[0].name, Some(DiagName::new("x")));
++     assert_eq!(stitching.arguments[1].name, None);
+++    let float = StitchedType {
+++        name: DiagName::new("float"),
+++        is_struct: false,
+++    };
+++    assert_eq!(stitching.result_type.as_ref(), Some(&float));
+++    assert!(stitching.arguments.iter().all(|a| a.msl_type == float));
++     assert!(abi.entries.is_empty());
++ 
++     // A plain `[[visible]]` function carries no stitching info; a `void` stitchable function
++@@ -3653,6 +3659,7 @@ fn visible_functions_decode() {
++         abi.visible_functions[0].stitching,
++         Some(Stitching {
++             result: None,
+++            result_type: None,
++             arguments: vec![]
++         })
++     );
++diff --git a/crates/metal2vulkan-air/src/abi/visible.rs b/crates/metal2vulkan-air/src/abi/visible.rs
++index c809c48..0b9ca44 100644
++--- a/crates/metal2vulkan-air/src/abi/visible.rs
+++++ b/crates/metal2vulkan-air/src/abi/visible.rs
++@@ -14,14 +14,15 @@
++ //!
++ //! The recursive MSL type descriptor of a stitching type is only required to be a node: it
++ //! describes the value for a stitching graph, which no translation reads (the helper functions
++-//! are ordinary functions of the module). Everything else is strict: an unknown key, a missing
++-//! operand, or a repeated attribute is an [`AbiError`].
+++//! are ordinary functions of the module). What it names is kept for the function's reflection
+++//! ([`StitchedType`]), and a descriptor of another shape names nothing. Everything else is
+++//! strict: an unknown key, a missing operand, or a repeated attribute is an [`AbiError`].
++ 
++ use super::keys::Key;
++-use super::md::{kept_diag, node_ops, saw_str, Ops, Site, Tok};
+++use super::md::{kept_diag, node_ops, saw_str, tok, Ops, Site, Tok};
++ use super::{
++-    Stitching, StitchingArgument, StitchingType, VisibleFunction, VisibleOutput, VisibleParam,
++-    VisibleParamKind,
+++    StitchedType, Stitching, StitchingArgument, StitchingType, VisibleFunction, VisibleOutput,
+++    VisibleParam, VisibleParamKind,
++ };
++ use crate::budget::Meter;
++ use crate::error::Error;
++@@ -144,9 +145,12 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
++     let key = Some(STITCHING_INFO);
++     let mut n = Ops::node(m, id, site.clone())?;
++     tag(&mut n, STITCHING_INFO)?;
++-    let result = match n.next(key)? {
++-        Tok::Null => None,
++-        Tok::Node(ty) => Some(stitching_type(m, ty, site)?),
+++    let (result, result_type) = match n.next(key)? {
+++        Tok::Null => (None, None),
+++        Tok::Node(ty) => {
+++            let (ty, msl_type) = stitching_type(m, ty, site, meter)?;
+++            (Some(ty), Some(msl_type))
+++        }
++         _ => return Err(site.err(AbiError::BadValue, key)),
++     };
++     let mut arguments = Vec::new();
++@@ -156,25 +160,33 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
++         let arg_key = Some(STITCHING_ARGUMENT);
++         let mut a = Ops::node(m, n.child(key)?, site.clone())?;
++         tag(&mut a, STITCHING_ARGUMENT)?;
++-        let ty = stitching_type(m, a.child(arg_key)?, site)?;
+++        let (ty, msl_type) = stitching_type(m, a.child(arg_key)?, site, meter)?;
++         let name = if a.is_done() {
++             None
++         } else {
++             Some(a.diag(arg_key, meter)?)
++         };
++         a.finish()?;
++-        arguments.push(StitchingArgument { ty, name });
+++        arguments.push(StitchingArgument { ty, msl_type, name });
++     }
++-    Ok(Stitching { result, arguments })
+++    Ok(Stitching {
+++        result,
+++        result_type,
+++        arguments,
+++    })
++ }
++ 
++ /// `!{!"air.stitching_type", !<descriptor>, <helper> x 4}`, each helper a function or `null`.
++-fn stitching_type(m: &Module, id: MdId, site: &Site) -> Result<StitchingType, Error> {
+++fn stitching_type(
+++    m: &Module,
+++    id: MdId,
+++    site: &Site,
+++    meter: &mut Meter,
+++) -> Result<(StitchingType, StitchedType), Error> {
++     let key = Some(STITCHING_TYPE);
++     let mut n = Ops::node(m, id, site.clone())?;
++     tag(&mut n, STITCHING_TYPE)?;
++-    // The MSL type descriptor: a node, not decoded (module documentation).
++-    n.child(key)?;
+++    let msl_type = msl_type(m, n.child(key)?, meter)?;
++     let mut helpers = [None; 4];
++     for helper in &mut helpers {
++         *helper = match n.next(key)? {
++@@ -184,7 +196,50 @@ fn stitching_type(m: &Module, id: MdId, site: &Site) -> Result<StitchingType, Er
++         };
++     }
++     n.finish()?;
++-    Ok(StitchingType { helpers })
+++    Ok((StitchingType { helpers }, msl_type))
+++}
+++
+++/// What the MSL type descriptor `id` names: `!{!"air.<scalar>_type", ..}`,
+++/// `!{!"air.vector_type", i32 <size>, i32 <align>, <qualifiers>, !<element>, i32 <n>}`,
+++/// `!{!"air.matrix_type", .., !<element>, i32 <columns>, i32 <rows>}`, or
+++/// `!{!"air.struct_type", .., !"<name>", !<fields>}`. Never refused (module documentation).
+++fn msl_type(m: &Module, id: MdId, meter: &mut Meter) -> Result<StitchedType, Error> {
+++    let operand = |id, i: usize| node_ops(m, id)?.get(i).and_then(|&op| tok(m, op));
+++    let kind = |id| match operand(id, 0) {
+++        Some(Tok::Str(s)) => s.strip_prefix(b"air.")?.strip_suffix(b"_type"),
+++        _ => None,
+++    };
+++    // The element's scalar, then each count: `float`, 4, 4 is `float4x4`.
+++    let shaped = |counts: &[usize]| {
+++        let Some(Tok::Node(element)) = operand(id, 4) else {
+++            return None;
+++        };
+++        let mut name = String::from_utf8_lossy(kind(element)?).into_owned();
+++        for (i, &at) in counts.iter().enumerate() {
+++            let Some(Tok::Int { value, .. }) = operand(id, at) else {
+++                return None;
+++            };
+++            if i > 0 {
+++                name.push('x');
+++            }
+++            name.push_str(&value.to_string());
+++        }
+++        Some(name.into_bytes())
+++    };
+++    let is_struct = kind(id) == Some(b"struct".as_slice());
+++    let name = match kind(id) {
+++        Some(b"struct") => match operand(id, 4) {
+++            Some(Tok::Str(s)) => Some(s.to_vec()),
+++            _ => None,
+++        },
+++        Some(b"vector") => shaped(&[5]),
+++        Some(b"matrix") => shaped(&[5, 6]),
+++        other => other.map(<[u8]>::to_vec),
+++    };
+++    Ok(StitchedType {
+++        name: kept_diag(&name.unwrap_or_default(), meter)?,
+++        is_struct,
+++    })
++ }
++ 
++ /// The node's leading tag string must be `want`; another is `UnknownKey`, naming it.
++diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
++index a0c3321..8f295ba 100644
++--- a/crates/metal2vulkan/src/library/function.rs
+++++ b/crates/metal2vulkan/src/library/function.rs
++@@ -30,6 +30,7 @@ use crate::error::{DescriptorError, DiagName, Error, InternalError, InternalKind
++ use crate::metal;
++ use crate::reflection::{
++     FunctionConstant as ReflectedConstant, FunctionProperties, FunctionReflection,
+++    StitchableSignature,
++ };
++ 
++ /// A metallib, bitcode wrapper, or raw bitcode module, as owned bytes with its function table.
++@@ -584,6 +585,33 @@ impl Function {
++         }
++     }
++ 
+++    /// What a `[[stitchable]]` function takes and returns ([`StitchableSignature`]), its AIR
+++    /// decoded under `budget`; `None` for any other function.
+++    ///
+++    /// Refused: the decode's own errors.
+++    pub fn stitchable_signature(
+++        &self,
+++        budget: &Budget,
+++    ) -> Result<Option<StitchableSignature>, Error> {
+++        let e = self.entry()?;
+++        if e.stage != FunctionStage::Visible {
+++            return Ok(None);
+++        }
+++        let bitcode = self.bitcode()?;
+++        let mut m = Meter::new(budget);
+++        crate::pipeline::compile::guarded(|| {
+++            let decoded = crate::air::decode(bitcode, &mut m)?;
+++            let symbol = |v: &&crate::air::abi::VisibleFunction| {
+++                let f = decoded.module.func(v.func);
+++                f.and_then(|f| decoded.module.symbols().get(f.name)) == Some(e.name.as_bytes())
+++            };
+++            let found = decoded.abi.visible_functions.iter().find(symbol);
+++            Ok(found
+++                .and_then(|v| v.stitching.as_ref())
+++                .map(crate::reflection::stitchable_signature))
+++        })
+++    }
+++
++     /// What `MTLFunction` states about the function made with the constant values `constants`
++     /// (`newFunctionWithName:constantValues:error:`), as [`Function::properties`] states about
++     /// the function itself, except that an attribute a constant gates off is left out, as Metal
++diff --git a/crates/metal2vulkan/src/reflection/function.rs b/crates/metal2vulkan/src/reflection/function.rs
++index 1be12a7..4bc7cac 100644
++--- a/crates/metal2vulkan/src/reflection/function.rs
+++++ b/crates/metal2vulkan/src/reflection/function.rs
++@@ -7,7 +7,10 @@
++ use std::collections::BTreeMap;
++ 
++ use super::types::data_type;
++-use crate::air::abi::{AbiInt, ArgTypeInfo, EntryPoint, ParamRole, PatchInput, PatchKind, Stage};
+++use crate::air::abi::{
+++    AbiInt, ArgTypeInfo, EntryPoint, ParamRole, PatchInput, PatchKind, Stage, StitchedType,
+++    Stitching,
+++};
++ use crate::air::error::{DiagName, Location};
++ use crate::error::{Error, Feature, Unsupported};
++ use crate::library::FunctionStage;
++@@ -167,6 +170,56 @@ impl FunctionProperties {
++     }
++ }
++ 
+++/// What a `[[stitchable]]` function takes and returns, from its AIR's `air.stitching_info`: what
+++/// Metal's own function object answers Core Image's `returnType` and `arguments` with (a struct by
+++/// its type's name, `coreimage::Sampler`), by which Core Image tells its kernels apart.
+++#[non_exhaustive]
+++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+++pub struct StitchableSignature {
+++    /// The return value (`None`: a `void` function).
+++    pub result: Option<StitchedValue>,
+++    /// The arguments in the order the function declares them.
+++    pub arguments: Vec<StitchedValue>,
+++}
+++
+++/// One value of a [`StitchableSignature`].
+++#[non_exhaustive]
+++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+++pub struct StitchedValue {
+++    /// An argument's name.
+++    pub name: Option<String>,
+++    /// The value's `MTLDataType`; `None` for a type that is neither a number nor a struct.
+++    pub data_type: Option<DataType>,
+++    /// A struct's name.
+++    pub struct_name: Option<String>,
+++}
+++
+++/// The signature `stitching` states.
+++pub(crate) fn stitchable_signature(stitching: &Stitching) -> StitchableSignature {
+++    let value = |ty: &StitchedType, name: Option<&DiagName>| {
+++        let spelled = ty.name.to_string();
+++        StitchedValue {
+++            name: name.map(ToString::to_string),
+++            data_type: if ty.is_struct {
+++                Some(DataType::Struct)
+++            } else {
+++                data_type(&spelled)
+++            },
+++            struct_name: ty.is_struct.then_some(spelled),
+++        }
+++    };
+++    StitchableSignature {
+++        result: stitching.result_type.as_ref().map(|ty| value(ty, None)),
+++        arguments: stitching
+++            .arguments
+++            .iter()
+++            .map(|a| value(&a.msl_type, a.name.as_ref()))
+++            .collect(),
+++    }
+++}
+++
++ /// A value Metal's answer was not measured for: refused, typed.
++ fn unmeasured() -> Error {
++     Error::Unsupported(Unsupported::not_implemented(Feature::Reflection))
++diff --git a/crates/metal2vulkan/src/reflection/mod.rs b/crates/metal2vulkan/src/reflection/mod.rs
++index 4df2264..4ef5af3 100644
++--- a/crates/metal2vulkan/src/reflection/mod.rs
+++++ b/crates/metal2vulkan/src/reflection/mod.rs
++@@ -95,10 +95,13 @@ pub(crate) use derive::{
++     bindings, needs_resolution, read_attributes, specialization_decides_reads, specialized_reads,
++     Channel, UnspecializedReads,
++ };
+++pub(crate) use function::stitchable_signature;
++ pub(crate) use function::{
++     entry_properties, metallib_constants, metallib_properties, module_constants, visible_properties,
++ };
++-pub use function::{Attribute, FunctionConstant, FunctionProperties};
+++pub use function::{
+++    Attribute, FunctionConstant, FunctionProperties, StitchableSignature, StitchedValue,
+++};
++ 
++ use std::collections::{BTreeMap, BTreeSet};
++ 
++diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
++index 0045480..fba7dc5 100644
++--- a/crates/metal2vulkan/src/tests/engine_identity.rs
+++++ b/crates/metal2vulkan/src/tests/engine_identity.rs
++@@ -2928,13 +2928,23 @@ fn tail_test_uses(stem: &str, fragment: bool, reads: u32) -> Option<(usize, usiz
++ fn the_floor_s_tail_returns_at_entry_without_per_field_selects() {
++     for (fragment, expected_pushed) in [(true, 3usize), (false, 4usize)] {
++         for stem in PROFILES.iter().copied().chain(["runtime-floor"]) {
++-            let Some((pushed, selects, branches, returns)) = tail_test_uses(stem, fragment, 3) else {
+++            let Some((pushed, selects, branches, returns)) = tail_test_uses(stem, fragment, 3)
+++            else {
++                 return;
++             };
++             assert_eq!(pushed, expected_pushed, "{stem} fragment={fragment}");
++-            assert_eq!(selects, 0, "{stem} fragment={fragment}: a select on the tail");
++-            assert_eq!(branches, 1, "{stem} fragment={fragment}: the branch on the tail");
++-            assert_eq!(returns, 2, "{stem} fragment={fragment}: the module's returns");
+++            assert_eq!(
+++                selects, 0,
+++                "{stem} fragment={fragment}: a select on the tail"
+++            );
+++            assert_eq!(
+++                branches, 1,
+++                "{stem} fragment={fragment}: the branch on the tail"
+++            );
+++            assert_eq!(
+++                returns, 2,
+++                "{stem} fragment={fragment}: the module's returns"
+++            );
++         }
++     }
++ }
++diff --git a/crates/metal2vulkan/src/tests/engine_stitched.rs b/crates/metal2vulkan/src/tests/engine_stitched.rs
++index 6ba8886..8927031 100644
++--- a/crates/metal2vulkan/src/tests/engine_stitched.rs
+++++ b/crates/metal2vulkan/src/tests/engine_stitched.rs
++@@ -20,6 +20,7 @@ use crate::device::{Device, DeviceDescription, DevicePolicy};
++ use crate::error::Error;
++ use crate::library::{FunctionConstantValues, FunctionStage, Library};
++ use crate::lower::select::LowerInputs;
+++use crate::metal::DataType;
++ use crate::pipeline::compile::{compile_bitcode_linked, EntryRef, LinkedSource};
++ use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
++ use crate::pipeline::testing::{
++@@ -29,6 +30,7 @@ use crate::pipeline::testing::{
++ use crate::pipeline::{
++     ComputePipelineDescriptor, FunctionDescriptor, LinkedFunction, LinkedFunctions, StageSource,
++ };
+++use crate::reflection::StitchedValue;
++ use crate::spirv::interp::{run, Buffer, Config, Resources};
++ use crate::spirv::testing::committed_profiles;
++ 
++@@ -191,3 +193,107 @@ fn a_kernel_linking_a_stitched_function_validates_on_every_profile() {
++         }
++     }
++ }
+++
+++/// A stitchable function as Metal's front end describes one: a sampler and a destination, each a
+++/// struct the call passes by its fields, around a vector, a scalar and a matrix.
+++const SIGNED: &str = r#"
+++target triple = "air64_v29-apple-macosx27.0.0"
+++define internal void @helper(ptr %p) {
+++  ret void
+++}
+++define <4 x float> @signed(ptr addrspace(1) %image.0, ptr addrspace(2) %image.1, <2 x float> %center, half %factor, [2 x <3 x float>] %m, <2 x float> %dst.0) {
+++  ret <4 x float> zeroinitializer
+++}
+++define float @plain(float %x) {
+++  ret float %x
+++}
+++!air.visible = !{!0, !40}
+++!0 = !{ptr @signed, !1, !3, !10}
+++!1 = !{!2}
+++!2 = !{!"air.visible_output", !"air.arg_type_name", !"float4"}
+++!3 = !{!4, !5, !6, !7, !8, !9}
+++!4 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+++!5 = !{i32 1, !"air.visible_input", !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+++!6 = !{i32 2, !"air.visible_input", !"air.arg_type_name", !"float2", !"air.arg_name", !"center"}
+++!7 = !{i32 3, !"air.visible_input", !"air.arg_type_name", !"half", !"air.arg_name", !"factor"}
+++!8 = !{i32 4, !"air.visible_input", !"air.arg_type_name", !"float2x3", !"air.arg_name", !"m"}
+++!9 = !{i32 5, !"air.visible_input", !"air.arg_type_name", !"float2", !"air.arg_name", !"c"}
+++!10 = !{!"air.stitching_info", !11, !14, !19, !22, !25, !28, !31}
+++!11 = !{!"air.stitching_type", !12, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!12 = !{!"air.vector_type", i32 16, i32 16, null, !13, i32 4}
+++!13 = !{!"air.float_type", i32 4, i32 4, null}
+++!14 = !{!"air.stitching_argument", !15, !"image"}
+++!15 = !{!"air.stitching_type", !16, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!16 = !{!"air.struct_type", i32 16, i32 8, null, !"coreimage::Sampler", !17}
+++!17 = !{!18}
+++!18 = !{!"air.record_field", i32 0, i32 4, !13, !"t", null}
+++!19 = !{!"air.stitching_argument", !20, !"center"}
+++!20 = !{!"air.stitching_type", !21, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!21 = !{!"air.vector_type", i32 8, i32 8, null, !13, i32 2}
+++!22 = !{!"air.stitching_argument", !23, !"factor"}
+++!23 = !{!"air.stitching_type", !24, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!24 = !{!"air.half_type", i32 2, i32 2, null}
+++!25 = !{!"air.stitching_argument", !26, !"m"}
+++!26 = !{!"air.stitching_type", !27, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!27 = !{!"air.matrix_type", i32 32, i32 16, null, !13, i32 2, i32 3}
+++!28 = !{!"air.stitching_argument", !29}
+++!29 = !{!"air.stitching_type", !30, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!30 = !{!"air.lvalue_reference_type", i32 8, i32 8, null, !13}
+++!31 = !{!"air.stitching_argument", !32, !"_dst"}
+++!32 = !{!"air.stitching_type", !33, ptr @helper, ptr @helper, ptr @helper, ptr @helper}
+++!33 = !{!"air.struct_type", i32 8, i32 8, null, !"coreimage::Destination", !34}
+++!34 = !{!35}
+++!35 = !{!"air.record_field", i32 0, i32 8, !21, !"c", null}
+++!40 = !{ptr @plain, !41, !43}
+++!41 = !{!42}
+++!42 = !{!"air.visible_output", !"air.arg_type_name", !"float"}
+++!43 = !{!44}
+++!44 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"float", !"air.arg_name", !"x"}
+++"#;
+++
+++#[test]
+++fn a_stitchable_function_states_its_signature() {
+++    let Some(module) = assembled("signed", llvm_assemble_text(SIGNED)) else {
+++        return;
+++    };
+++    let value = |name: Option<&str>, ty: Option<DataType>, of: Option<&str>| {
+++        (name.map(str::to_owned), ty, of.map(str::to_owned))
+++    };
+++    let read = |v: &StitchedValue| (v.name.clone(), v.data_type, v.struct_name.clone());
+++    let budget = Budget::standard();
+++    // The module itself, and the metallib that holds it.
+++    let air = Library::from_air(&module).expect("module");
+++    let metallib =
+++        Library::from_metallib(&stitched::library(&[("signed", &module)])).expect("metallib");
+++    for library in [&air, &metallib] {
+++        let f = library.function("signed").expect("function");
+++        let s = f.stitchable_signature(&budget).expect("decode");
+++        let s = s.expect("a stitchable function");
+++        assert_eq!(
+++            s.result.as_ref().map(read),
+++            Some(value(None, Some(DataType::Float4), None))
+++        );
+++        assert_eq!(
+++            s.arguments.iter().map(read).collect::<Vec<_>>(),
+++            [
+++                value(
+++                    Some("image"),
+++                    Some(DataType::Struct),
+++                    Some("coreimage::Sampler")
+++                ),
+++                value(Some("center"), Some(DataType::Float2), None),
+++                value(Some("factor"), Some(DataType::Half), None),
+++                value(Some("m"), Some(DataType::Float2x3), None),
+++                value(None, None, None),
+++                value(
+++                    Some("_dst"),
+++                    Some(DataType::Struct),
+++                    Some("coreimage::Destination")
+++                ),
+++            ]
+++        );
+++    }
+++    // A plain visible function has no stitching info.
+++    let plain = air.function("plain").expect("function");
+++    assert_eq!(plain.stitchable_signature(&budget), Ok(None));
+++}
+diff --git a/bridge/surface_use_cmdbuf_host.mm b/bridge/surface_use_cmdbuf_host.mm
+index 9a6acaa7d69bde342e62a87c667942c237f799c2..74b813bab44b5ea95daeb7451365db4dc3681201 100644
+--- a/bridge/surface_use_cmdbuf_host.mm
++++ b/bridge/surface_use_cmdbuf_host.mm
+@@ -298,6 +298,7 @@ NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *na
+ void nmb_function_release(NmbFunction *) {}
+ bool nmb_function_set_specialized_name(NmbFunction *, const char *) { return true; }
+ uint64_t nmb_function_type(const NmbFunction *) { return 0; }
++NmbReflection *nmb_function_stitchable_signature(const NmbFunction *) { return nullptr; }
+ uint64_t nmb_function_patch_type(const NmbFunction *) { return 0; }
+ int64_t nmb_function_patch_control_point_count(const NmbFunction *) { return 0; }
+ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *) { return nullptr; }

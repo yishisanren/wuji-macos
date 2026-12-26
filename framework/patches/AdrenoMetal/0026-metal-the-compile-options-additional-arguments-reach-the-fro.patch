@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:55:01 +0800
+Subject: [PATCH] metal: the compile options' additional arguments reach the
+ front end
+
+Core Image compiles its Metal kernels with the directory of CIKernelMetalLib.h in them. Without it every such kernel was refused and
+Photo Booth ended on its first effect.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index e76c7e13bfae14e434946802cf7d05a229f447a7..e82d5e029aa2f72b24daa17bb0329fe4e5367c21 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1214,6 +1214,12 @@ static NSString *compileArguments(MTLCompileOptions *options) {
+  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
+   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
+  }];
++ // Core Image's own (Photo Booth's effects): the directory of its CIKernelMetalLib.h; one string, as a command line has it.
++ const SEL moreSelector=sel_registerName("additionalCompilerArguments");
++ if([options respondsToSelector:moreSelector]) {
++  NSString *more=((id (*)(id,SEL))objc_msgSend)(options,moreSelector);
++  if([more isKindOfClass:[NSString class]] && more.length)[arguments addObject:more];
++ }
+  static NSString *cachedModCache=nil;
+  static dispatch_once_t modCacheOnce;
+  dispatch_once(&modCacheOnce,^{

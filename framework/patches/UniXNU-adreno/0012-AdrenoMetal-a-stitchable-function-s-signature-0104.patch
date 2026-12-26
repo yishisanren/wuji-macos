@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:29:11 +0800
+Subject: [PATCH] AdrenoMetal: a stitchable function's signature (0104)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal                  | 2 +-
+ scripts/build-adreno-metal-bridge.py | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index d2b4b9f078ba7f2ff1cb756c4839a0dc1cdd3715..fe96edf11981223b99e1c06649f0703cc1813a5a 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit d2b4b9f078ba7f2ff1cb756c4839a0dc1cdd3715
++Subproject commit fe96edf11981223b99e1c06649f0703cc1813a5a
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index 8750b9da7b99ed3fcc7d40ba3ae628cbcbfbd21c..25bf49186cf4153a981ac06adaed3879aa13ed3b 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -54,6 +54,7 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0101-runtime-tell-attachment-formats.patch',
+     '0102-runtime-unused-attachments.patch',
+     '0103-runtime-hidden-stencil.patch',
++    '0104-translator-stitchable-signature.patch',
+ ]]
+ 
+ 

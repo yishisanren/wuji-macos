@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 1280 x 800 at 2x is what Settings calls the default. Without this WindowServer takes 2560 x 1600 at 1x: the panel is under 6.5 inches wide -->
+	<key>default-resolution</key>
+	<data>
+	AAADIAAABQAAAAAA
+	</data>
+	<key>IOGFlags</key>
+	<integer>4</integer>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAAFAAAACAA=
+		</data>
+		<data>
+		AAAFoAAACQA=
+		</data>
+		<data>
+		AAAHCAAAC0A=
+		</data>
+	</array>
+</dict>
+</plist>

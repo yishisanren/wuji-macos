@@ -1,0 +1,11 @@
+version = 1
+[boot]
+timeout = 20
+default = "reset"
+[ui]
+title = "wuji UEFI test - returns to Android in 20 s"
+[[entry]]
+id = "reset"
+title = "Restart to Android"
+type = "action"
+action = "reset"

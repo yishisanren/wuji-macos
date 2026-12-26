@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 19:13:26 +0800
+Subject: [PATCH] macOS: a display mode is set as a whole inside the gate
+
+Its number was written on the client's thread before the gate: with two clients at once the number could be one mode's, and the tick and the panel another's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp     | 18 ++++++++++--------
+ Test/check-refresh-rates.py | 26 +++++++++++++++++++-------
+ 2 files changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index ed76658021170d0a4a927e94d1e4545d479d499a..a84305f54bcf2682eaceee6b55dd50ef4673ad87 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -2620,14 +2620,16 @@ public:
+     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
+     uint32_t colorRemapMode=0;
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+-        unsigned hz=timingRate(timingID-(uint32_t)kDisplayTimingID);
+-        if(colorID!=kDisplayColorID || !hz)return kIOReturnBadArgument;
+-        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+-        // This is the client's thread; the tick and the swaps are the work loop's. Never an error for a mode of ours: QuartzCore aborts on one.
+-        if(IOWorkLoop *loop=vsyncTimer && hz!=vsyncHz?getWorkLoop():nullptr)loop->runAction([](OSObject *owner,void *rate,void *,void *,void *)->IOReturn {
+-            static_cast<NativeLegacyDisplay *>(owner)->runAt(*static_cast<unsigned *>(rate));return kIOReturnSuccess;
+-        },this,&hz);
++        if(colorID!=kDisplayColorID || !timingRate(timingID-(uint32_t)kDisplayTimingID))return kIOReturnBadArgument;
++        auto action=[](OSObject *owner,void *argument,void *,void *,void *)->IOReturn {
++            auto *d=static_cast<NativeLegacyDisplay *>(owner);const uint32_t id=*static_cast<uint32_t *>(argument);
++            uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
++            d->setProperty("DisplayWidth",width,32);d->setProperty("DisplayHeight",height,32);d->setProperty("DPTimingModeId",id,32);
++            d->runAt(timingRate(id-(uint32_t)kDisplayTimingID));return kIOReturnSuccess;
++        };
++        // This is the client's thread; the tick and the swaps are the work loop's. All of a mode at once, its number as well: two clients leave nothing half and
++        // half. Never an error for a mode of ours: QuartzCore aborts on one.
++        if(IOWorkLoop *loop=getWorkLoop())loop->runAction(action,this,&timingID);else action(this,&timingID,nullptr,nullptr,nullptr);
+         return kIOReturnSuccess;
+     }
+     // The panel, the tick and the refresh properties at another rate (OPPO Pad Mini's port, board/opd2515, BSD-2-Clause-Patent).
+diff --git a/Test/check-refresh-rates.py b/Test/check-refresh-rates.py
+index 81d8575a2ed8701e8e3d2d75e8903ec29a5dff30..0726a05463d9c76c9db1a82a5a38566680d3bff9 100644
+--- a/Test/check-refresh-rates.py
++++ b/Test/check-refresh-rates.py
+@@ -29,6 +29,7 @@ harness = r'''
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <functional>
+ #include <map>
+ #include <string>
+ #include <vector>
+@@ -99,9 +100,10 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {*t = ns * 24
+ extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz) {printf("observed %u %u\n", event, hz);}
+ extern "C" bool native_legacy_set_refresh_properties(void *display);
+ OUTSIDE
+-static bool gInGate; static int gEntered;
++static bool gInGate; static int gEntered; static std::function<void()> gFirst;   // what another client gets done while this one waits for the gate
+ struct IOWorkLoop {
+     IOReturn runAction(IOReturn (*f)(OSObject *, void *, void *, void *, void *), OSObject *o, void *a) {
++        if (gFirst) {auto first = std::move(gFirst); gFirst = nullptr; first();}
+         assert(!gInGate); gInGate = true; ++gEntered; const IOReturn r = f(o, a, nullptr, nullptr, nullptr); gInGate = false; return r;}
+ };
+ struct IOMobileFramebufferLegacy : OSObject {        // the family's slot 301: 1/60 s to 1/24 s
+@@ -109,7 +111,8 @@ struct IOMobileFramebufferLegacy : OSObject {        // the family's slot 301: 1
+ };
+ struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
+     IOWorkLoop loop;
+-    IOWorkLoop *getWorkLoop() {return &loop;}
++    bool noLoop = false;
++    IOWorkLoop *getWorkLoop() {return noLoop ? nullptr : &loop;}
+     std::map<std::string, std::string> props;
+     bool setProperty(const char *k, OSObject *o) {props[k] = o->text(); return true;}
+     bool setProperty(const char *k, uint64_t v, unsigned bits) {props[k] = std::to_string(v) + ":" + std::to_string(bits); return true;}
+@@ -122,8 +125,8 @@ struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
+     void startVsync() {unsigned hz = native_legacy_refresh_hz(); if (!hz) return; vsyncHz = hz; vsyncTimer = this; nanoseconds_to_absolutetime(1000000000ull / hz, &vsyncInterval); nanoseconds_to_absolutetime(500000, &vsyncPllMaxSlew);}
+ METHODS
+     void show(const char *what) {
+-        printf("%s: hz %u interval %llu slew %llu anchor %llu period %llu span %d last %llu, %d times in the gate\n", what, vsyncHz, (unsigned long long)vsyncInterval, (unsigned long long)vsyncPllMaxSlew,
+-               (unsigned long long)vsyncPllAnchor, (unsigned long long)measuredPeriod, periodEst.span, (unsigned long long)lastConfirmedLatchAbs, gEntered);
++        printf("%s: hz %u interval %llu slew %llu anchor %llu period %llu span %d last %llu\n", what, vsyncHz, (unsigned long long)vsyncInterval, (unsigned long long)vsyncPllMaxSlew,
++               (unsigned long long)vsyncPllAnchor, (unsigned long long)measuredPeriod, periodEst.span, (unsigned long long)lastConfirmedLatchAbs);
+         for (auto &[k, v] : props) printf("  %s = %s\n", k.c_str(), v.c_str());
+     }
+ };
+@@ -170,8 +173,9 @@ int main() {
+             assert(d.setDigitalOutMode(100, 1000 + k) == (there ? kIOReturnSuccess : kIOReturnBadArgument));   // what is published is never refused
+             if (!there) {assert(d.props == before && gEntered == entered && gRuns.empty()); continue;}
+             assert(d.props["DPTimingModeId"] == std::to_string(1000 + k) + ":32" && d.props["DisplayWidth"] == "1600:32" && d.props["DisplayHeight"] == "2560:32" && d.vsyncHz == hz[k]);
+-            if (!k) {assert(gEntered == entered && gRuns.empty() && d.vsyncPllAnchor == 5); continue;}          // as it was
+-            assert(gEntered == entered + 1 && gRuns == std::vector<unsigned>{hz[k]} && gPublished == 1);
++            assert(gEntered == entered + 1);
++            if (!k) {assert(gRuns.empty() && d.vsyncPllAnchor == 5); continue;}                                    // as it was
++            assert(gRuns == std::vector<unsigned>{hz[k]} && gPublished == 1);
+             uint64_t ticks; nanoseconds_to_absolutetime(1000000000ull / hz[k], &ticks);
+             assert(d.vsyncInterval == ticks && !d.vsyncPllAnchor && !d.measuredPeriod && !d.lastConfirmedLatchAbs && !d.periodEst.span && d.vsyncPllMaxSlew == 12000);
+             assert(gWords[0] == (1ull << 32) / hz[k] && gWords[2] == gWords[0] && gWords[3] == gWords[1] && gWords[1] + 1 >= ticks && gWords[1] <= ticks + 1 && gWords[4] == 7);   // one fixed rate, 60 too
+@@ -181,7 +185,15 @@ int main() {
+         assert(!d.setDigitalOutMode(100, 1000) && d.vsyncHz == 120 && gRuns.size() == (gRates > 1));
+     }
+     gRates = 15;
+-    {NativeLegacyDisplay d; assert(!d.setDigitalOutMode(100, 1001) && gRuns.size() == 1 && !d.vsyncHz);}         // no tick: nothing to change
++    {NativeLegacyDisplay d; assert(!d.setDigitalOutMode(100, 1001) && gRuns.size() == 1 && !d.vsyncHz);         // no tick: nothing to change
++     d.noLoop = true; assert(!d.setDigitalOutMode(100, 1002) && d.props["DPTimingModeId"] == "1002:32");}   // nor a work loop yet
++    for (unsigned a = 0; a < 4; ++a) for (unsigned b = 0; b < 4; ++b) {   // two clients: all of it is the one's that gets the gate last
++        NativeLegacyDisplay d; d.startVsync();
++        gRuns = {120};
++        gFirst = [&] {assert(!d.setDigitalOutMode(100, 1000 + b));};
++        assert(!d.setDigitalOutMode(100, 1000 + a) && !gFirst);
++        assert(d.props["DPTimingModeId"] == std::to_string(1000 + a) + ":32" && d.vsyncHz == hz[a] && gRuns.back() == hz[a]);
++    }
+     const int live = gLive;                              // whatever cannot be made: not published, nothing leaks
+     for (gFail = 0;; ++gFail) {
+         gCalls = 0;

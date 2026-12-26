@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 12:50:35 +0800
+Subject: [PATCH] NativeLegacyDisplay: stop() forgets what is under way only
+ when nothing can start any more
+
+transferred and gpuRequest were cleared outside the gate and before primary: a second try, or a submission, that had the gate just before stop() did drew
+the next frame with the CPU while the GPU still drew the one before it. All of it happens in the gate now, primary first, then the timer.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index ab1861fae33b994e5d5d08b9bc7ce36f12e759de..78f5606aa04824e1881c26d4db266520241dab87 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1431,12 +1431,14 @@ public:
+     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+     void stop(IOService *provider) override {
+         stopVsync();
+-        transferred=false;
+-        gpuRequest=nullptr;gpuRetired=false;
+         // The timer and cancellation must take ownership of a request on the same work loop.
+         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);
+-            d->primary=false;   // no kick shows anything from here on
++            // First: no kick shows anything from here on, and a late callback finds nothing to do. Before that nothing below may be cleared:
++            // the next frame would be drawn by the CPU while the GPU still draws the one before it.
++            d->primary=false;
++            if(d->retryTimer)d->retryTimer->cancelTimeout();
++            d->transferred=false;d->gpuRequest=nullptr;d->gpuRetired=false;
+             d->disarmFenceWatch();
+             d->directToBoot();
+             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
+@@ -1589,6 +1591,7 @@ public:
+     // previous frame until the user touched it again). A retirement inside a kick only asks the running kick to loop.
+     bool kicking=false,rekick=false;
+     void kickSwapQueue() override {
++        if(!primary)return;
+         track();
+         armVsync();
+         if(kicking){rekick=true;return;}

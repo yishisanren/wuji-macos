@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 11:36:07 +0800
+Subject: [PATCH] NativeLegacyDisplay: only a queued swap changes the panel's
+ state
+
+validateSwap() marked the panel dark or lit, handed the console over and told
+the standby that the display comes on, on the client's thread, before the swap
+was certain. A black frame that was refused after that left the panel marked
+dark behind eight bright ones, which kept power state 1 from waking it; a bright
+one that was refused woke it with a black frame last in the queue.
+
+All of it now happens where a swap is first seen in the queue. validateSwap()
+only answers, and reports for the statistics.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp    | 16 +++++-----
+ Test/check-dropped-swap.py | 64 +++++++++++++++++++++++++++-----------
+ Test/check-scaled-swap.py  |  5 +--
+ 3 files changed, 55 insertions(+), 30 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 806bc440d5b67c326dd1a5d362269e4f32119e67..fc24ac260347fd4abd6069b50a678a9b4990a70e 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -495,8 +495,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
+         for(unsigned i=0;i<8;++i)if(arrived>>i&1)noteArrival(tracked[i].request);
+     }
++    // The swap is in the queue now, not only accepted. What follows from it for the console and the panel waits until here: one that is refused, by
++    // validateSwap() or by the family after it, changes nothing.
+     void noteArrival(const OriginalLegacySwapRequest *request) {
+         if(request==gpuRequest)gpuRetired=true;   // the family took away the one that is being copied, which lay here: the end of its copy is not this one's
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        handOffConsole();
++#endif
++        OSObject *surface=nullptr;memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
++        const bool wasBlanked=gPanelBlanked;gPanelBlanked=!surface;   // validateSwap() accepts one without a surface as a blank one only
++        __atomic_store_n(&native_legacy_panel_off,surface?0u:1u,__ATOMIC_RELEASE);
++        if(surface && wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);
+         stat(0);note(1,-1,request);
+         const unsigned depth=trackedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+     }
+@@ -2150,13 +2159,6 @@ public:
+                 reason=5;accepted=true;
+             }
+         }
+-        if(accepted){
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-            handOffConsole();
+-#endif
+-            if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
+-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+-        }
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+     // The original slot-188 caller passes a uint32_t output and consumes an
+diff --git a/Test/check-dropped-swap.py b/Test/check-dropped-swap.py
+index 2d630f7cdb8e35b82596464fcf8a68f7a1823d29..736f2dba1f78045e2892060a5ba71ce87abdb7a4 100644
+--- a/Test/check-dropped-swap.py
++++ b/Test/check-dropped-swap.py
+@@ -2,7 +2,7 @@
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """The driver's presentation code as it stands in the source, validateSwap() included, on a small model of the family's queue, the panel and the GPU: a
+ swap that the family takes away while it is on its way must not stop the ones behind it, and neither may one that is accepted but not queued yet, or one
+-that cannot be drawn.
++that cannot be drawn. A frame that is not queued changes neither the panel's state nor who draws the console.
+ usage: check-dropped-swap.py [SOURCE [trace]]
+ With trace, only games in which the family takes nothing away: one line for each, the sum of every call the driver made, in order, with its
+ arguments and time (what validateSwap() reports for the statistics has a sum of its own). Two sources that print the same lines do the same on the
+@@ -37,6 +37,7 @@ harness = r'''
+ #include "NativeScanReturn.h"
+ #include "NativeSnapshotPin.h"
+ #include "NativeTimedPresent.h"
++#include <array>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -49,7 +50,7 @@ harness = r'''
+ typedef int IOReturn, boolean_t; typedef uint32_t UInt32, IOOptionBits; typedef uint64_t addr64_t, IOByteCount, vm_size_t; typedef void *task_t;
+ enum { kIOReturnSuccess = 0, kIOReturnBadArgument = -1, kIOReturnNoMemory = -2, kIOReturnNotReady = -3, kIOReturnUnsupported = -4, kIOMapAnywhere = 1, kIOMapReadOnly = 2, kIOMapCopybackCache = 4, kIOMemoryMapperNone = 0 };
+ static uint64_t gNow, gSum, gChecks;             // ns; the trace; what validateSwap() reports
+-static bool gSay;
++static bool gSay, gTraces;
+ static void trace(const char *what, std::initializer_list<uint64_t> v) {
+     for (const char *c = what; *c; ++c) gSum = (gSum ^ uint8_t(*c)) * 1099511628211ull;
+     gSum = (gSum ^ gNow) * 1099511628211ull;
+@@ -102,10 +103,10 @@ struct IOInterruptEventSource { void interruptOccurred(void *, IOService *, int)
+ struct PE_Video { uint64_t v_baseAddr, v_rowBytes, v_width, v_height, v_depth, v_rotate; };
+ enum : unsigned { W = 64, H = 8 };
+ static int PE_current_console(PE_Video *v) { *v = {0xb8000000u, W * 4, W, H, 32, 0}; return 0; }
+-static unsigned gEarly = 1, gRetirement = 1;
++static unsigned gEarly = 1, gRetirement = 1, gTransfer = 1;
+ static bool PE_parse_boot_argn(const char *name, void *to, int) {
+     const std::string n = name;
+-    const unsigned v = n == "early-retire" ? gEarly : n == "offline-legacy-validate" || n == "offline-legacy-transfer" || (n == "offline-legacy-cpu-present" && gRetirement) || n == "fb-half" ? 1 : n == "vsync" ? 120 : 0;
++    const unsigned v = n == "early-retire" ? gEarly : n == "offline-legacy-validate" || (n == "offline-legacy-transfer" && gTransfer) || (n == "offline-legacy-cpu-present" && gRetirement) || n == "fb-half" ? 1 : n == "vsync" ? 120 : 0;
+     trace(name, {v}); memcpy(to, &v, 4); return true;
+ }
+ static void *IOMalloc(size_t n) { return malloc(n); } static void IOFree(void *p, size_t) { free(p); }
+@@ -117,6 +118,8 @@ struct OriginalLegacySwapRequest { unsigned char raw[4096]; unsigned number; };
+ typedef OriginalLegacySwapRequest Request;
+ static std::map<unsigned, uint64_t> gDone;       // number: when
+ static std::vector<Request *> gFree;
++static unsigned gConsole, gWakes;                 // times the console was handed over, and the standby told that the display comes on
++static bool gNoID;                               // iPadOS: nothing tells a request from an earlier one at its address
+ static bool gReuse;                              // the next request comes at the address of the last one that went
+ static void giveBack(Request *r) { r->number = 0; gFree.insert(gReuse ? gFree.end() : gFree.begin(), r); }
+ struct IOMobileFramebufferLegacy : IOService {
+@@ -145,7 +148,7 @@ struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
+     IOMemoryMap *bootMapping = &gBootMap; void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false, primary = true, logicalPM = true;
+     IOWorkLoop *getWorkLoop() const { return &gLoop; }
+     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = W; *h = H; }
+-    void handOffConsole() { trace("console", {}); }
++    void handOffConsole() { ++gConsole; trace("console", {}); }
+ #include "body.inc"
+ };
+ #define NOTE(name, args, ...) extern "C" void name args { trace(#name, {__VA_ARGS__}); }
+@@ -168,13 +171,13 @@ NOTE(native_legacy_swap_stage, (unsigned s), s) NOTE(native_legacy_frame_observe
+ NOTE(native_legacy_frame_colors_observed, (const uint32_t *, const uint64_t *, uint64_t)) NOTE(native_legacy_transfer_observed, (IOReturn e, const void *, uint64_t n), uint64_t(e), n)
+ NOTE(native_legacy_copy_timing_observed, (uint64_t, uint64_t n), n) NOTE(native_legacy_retirement_observed, (IOService *)) NOTE(native_legacy_gpu_fallback_observed, (int s), uint64_t(s))
+ NOTE(native_legacy_vsync_notify, (void *, uint64_t t, uint64_t, uint64_t), t) NOTE(native_legacy_vsync_observed, (unsigned e, unsigned), e)
+-NOTE(sheng_gpu_note_display_wait, (void)) NOTE(sheng_display_standby_notify, (bool off), off) NOTE(sheng_display_standby_wait_awake, (void))
++NOTE(sheng_gpu_note_display_wait, (void)) extern "C" void sheng_display_standby_notify(bool off) { gWakes += !off; trace("sheng_display_standby_notify", {off}); } NOTE(sheng_display_standby_wait_awake, (void))
+ NOTE(native_adreno_register_display_wake, (void (*)(void *), void *)) NOTE(native_adreno_disarm_display_watch, (void))
+ extern "C" { volatile uint32_t native_ufs_dpu_state = 1u << 31; }
+ extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *, unsigned) { trace("map", {slot}); return 0x10000000u * (slot + 1); }
+ 
+ // The GPU: what it has been given to draw, and when each is done. The copy it was offered, and when that ends.
+-static uint32_t gSubmitted; static std::vector<uint64_t> gDraws; static uint64_t gCopyEnds; static bool gCopies, gDirect, gCopyFails;
++static uint32_t gSubmitted; static std::vector<uint64_t> gDraws; static uint64_t gCopyEnds; static bool gCopies, gDirect, gCopyFails, gForgot; static unsigned gOffers;    // gForgot: the driver was told to forget the copy
+ static uint32_t retired() { uint32_t n = 0; while (n < gDraws.size() && gDraws[n] <= gNow) ++n; return n; }
+ static uint64_t gWatch;
+ extern "C" bool native_adreno_fences(uint32_t *s, uint32_t *r) { *s = gSubmitted; *r = retired(); return true; }
+@@ -182,7 +185,7 @@ extern "C" bool native_adreno_fences_detail(uint32_t *s, uint32_t *r, uint32_t *
+ extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *i) { *i = {}; native_adreno_fences(&i->global_submitted, &i->global_retired); i->ring_done[0] = i->global_retired; i->surf_target[0] = gSubmitted; return true; }
+ extern "C" bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
+ extern "C" void native_adreno_arm_display_watch(uint32_t a, uint32_t, uint32_t b, bool) { trace("watch", {a, b}); }
+-extern "C" bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *m, uint64_t, uint32_t, uint32_t, uint32_t) { trace("offer", {word(uint64_t(m))}); if (!gCopies) return false; gCopyEnds = gNow + 3000000; return true; }
++extern "C" bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *m, uint64_t, uint32_t, uint32_t, uint32_t) { trace("offer", {word(uint64_t(m))}); if (!gCopies) return false; if (gCopyEnds && !gForgot) bad("offered", 0, "while another one is copied"); ++gOffers; gCopyEnds = gNow + 3000000; return true; }
+ 
+ static uint32_t gRandom;
+ static uint32_t any(uint32_t n) { gRandom = gRandom * 1664525u + 1013904223u; return (gRandom >> 8) % n; }
+@@ -209,8 +212,8 @@ static void run(uint64_t ns) {                   // time goes by: the panel take
+ static void begin(uint32_t seed) {
+     static Request pool[40]; gFree.clear(); for (Request &r : pool) giveBack(&r);
+     gRandom = seed; gNow = 1000000000; gSum = gChecks = 14695981039346656037ull; gLast = nullptr; word(0); gDone.clear(); gDraws.clear(); gSubmitted = gNumber = gTaken = 0; gCopyEnds = 0; gReading = nullptr;
+-    gLatch.at = gFence.at = gVsync.at = gRetry.at = 0; gFails = gFailing = gMaps = gHandedBack = 0; gPanel = gNow + 1000000; gBootMap.bytes = &gBoot; memset(gRegs, 0, sizeof gRegs);
+-    const unsigned way = any(4); gDirect = way == 0 || way == 3; gCopies = way != 2; gEarly = any(3) != 0; gCopyFails = !any(4); gRetirement = 1; gPanelBlanked = false; native_legacy_panel_off = 0; gReuse = any(2);
++    gLatch.at = gFence.at = gVsync.at = gRetry.at = 0; gFails = gFailing = gMaps = gHandedBack = gConsole = gWakes = gOffers = 0; gNoID = gForgot = false; gPanel = gNow + 1000000; gBootMap.bytes = &gBoot; memset(gRegs, 0, sizeof gRegs);
++    const unsigned way = any(4); gDirect = way == 0 || way == 3; gCopies = way != 2; gEarly = any(3) != 0; gCopyFails = !any(4); gRetirement = gTransfer = 1; gPanelBlanked = false; native_legacy_panel_off = 0; gReuse = any(2);
+     static char *room; if (!room) room = static_cast<char *>(malloc(sizeof(NativeLegacyDisplay))); else D->~NativeLegacyDisplay();
+     memset(room, 0, sizeof(NativeLegacyDisplay)); D = new (room) NativeLegacyDisplay;
+     static uint64_t pages[8192];
+@@ -222,23 +225,33 @@ static void begin(uint32_t seed) {
+ }
+ // swap_submit, in its two parts. On the client's thread: the compositor has drawn (-1: a blank one), and the driver is asked. nullptr: refused, the
+ // client gets an error.
+-static Request *check(int surface, bool scaled = false) {
++typedef std::array<unsigned, 4> Panel;
++static Panel panel() { return {gPanelBlanked, native_legacy_panel_off, gConsole, gWakes}; }
++static Request *check(int surface, bool scaled = false, bool wrong = false) {
+     Request *r = gFree.back(); gFree.pop_back();
+     memset(r->raw, 0, sizeof r->raw); r->number = ++gNumber;
+     const uint32_t full[4] = {0, 0, W, H}, half[4] = {0, 0, W / 2, H}, masks[3] = {1, surface < 0, 0};
+-    memcpy(r->raw + kRequestSwapID, &r->number, 4); memcpy(r->raw + kRequestMasks, masks, 12); memcpy(r->raw + kRequestDims, full + 2, 8);
++    if (!gNoID) memcpy(r->raw + kRequestSwapID, &r->number, 4); memcpy(r->raw + kRequestMasks, masks, 12); memcpy(r->raw + kRequestDims, full + 2, 8);
+     if (surface >= 0) {
+         OSObject *s = &gSurfaces[surface];
+         memcpy(r->raw + kRequestSurfaces, &s, 8); memcpy(r->raw + kRequestRect0, full, 16); memcpy(r->raw + kRequestRect1, scaled ? half : full, 16);
+         gDraws.push_back((gDraws.empty() || gDraws.back() < gNow ? gNow : gDraws.back()) + any(12) * 1000000ull); ++gSubmitted;
+     }
+-    if (D->validateSwap(r)) return r;
++    if (wrong) ++r->raw[kRequestDims];
++    const Panel was = panel(); const bool taken = D->validateSwap(r);
++    if (!gTraces && panel() != was) bad(taken ? "accepted, not queued: the panel's state" : "refused: the panel's state", 0, surface < 0 ? "goes dark" : "goes bright");
++    if (taken) return r;
+     giveBack(r); --gNumber; return nullptr;
+ }
+ // Later, in one hold of the command gate: the family queues it and kicks.
+-static Request *queue(Request *r) { if (!r) { bad("a good frame is refused", 0, "of " + std::to_string(gNumber + 1)); return r; } D->queue.push_back(r); D->kickSwapQueue(); return r; }
++static Request *queue(Request *r) {
++    if (!r) { bad("a good frame is refused", 0, "of " + std::to_string(gNumber + 1)); return r; } D->queue.push_back(r);
++    const bool dark = !*reinterpret_cast<OSObject **>(r->raw + kRequestSurfaces), last = D->queue.size() <= 8; D->kickSwapQueue();
++    if (!gTraces && last && (gPanelBlanked != dark || native_legacy_panel_off != dark || !gConsole)) bad("queued: the panel's state", 0, dark ? "not dark" : "not bright");
++    return r;
++}
+ static Request *submit(int surface) { return queue(check(surface)); }
+-static bool cancel(size_t i) { if (i >= D->queue.size()) return false; ++gTaken; Request *r = D->queue[i]; D->queue.erase(D->queue.begin() + long(i)); giveBack(r); return true; }
++static bool cancel(size_t i, bool kick = true) { if (i >= D->queue.size()) return false; ++gTaken; Request *r = D->queue[i]; D->queue.erase(D->queue.begin() + long(i)); giveBack(r); if (gNoID && kick) D->kickSwapQueue(); return true; }
+ template <typename T> static unsigned remembered(T *d, bool taken) {    // what the driver still has of frames that are done
+     unsigned n = 0; if (taken) for (auto &t : d->takenSwaps) n += t.request != nullptr;
+     if constexpr (requires { d->tracked; }) for (auto &t : d->tracked) n += t.request != nullptr;
+@@ -253,6 +266,7 @@ static void quiet(const char *what, uint32_t seed, bool taken = true) {    // tw
+ static void game(uint32_t seed, bool taking) {
+     begin(seed); const size_t most = taking ? 12 : 5; std::vector<Request *> asked;    // accepted, and queued only later
+     if (taking && any(2)) gFailing = 2 + any(12);
++    gNoID = taking && !any(3);
+     for (int i = 0; i < 120; ++i) {
+         const unsigned what = any(16);
+         if (what < 9) { if (D->queue.size() < most) { Request *r = check(int(gNumber % 3)); if (r && taking && !any(4)) asked.push_back(r); else queue(r); } }
+@@ -261,7 +275,7 @@ static void game(uint32_t seed, bool taking) {
+         else if (what == 11 && taking) { if (cancel(0)) while (any(2) && cancel(0)) {} }
+         else if (what == 12 && taking) { if (D->queue.size() == 2) std::swap(D->queue[0], D->queue[1]); }
+         else if (what == 13 && !asked.empty()) { Request *r = asked.back(); asked.pop_back(); if (any(4)) queue(r); else { ++gTaken; giveBack(r); } }    // or refused by the family
+-        else if (what == 14 && taking && !any(4)) { D->cancelSwapsAfterTimeout(); while (cancel(0)) {} }    // its last client goes: no kick
++        else if (what == 14 && taking && !any(4)) { D->cancelSwapsAfterTimeout(); gForgot = true; while (cancel(0, false)) {} }    // its last client goes: no kick
+         run(any(9) * 1000000ull);
+     }
+     for (Request *r : asked) queue(r);
+@@ -270,7 +284,7 @@ static void game(uint32_t seed, bool taking) {
+ }
+ extern "C" const char *__asan_default_options() { return "detect_leaks=0"; }
+ int main(int argc, char **argv) {
+-    const bool traces = argc > 1 && !strcmp(argv[1], "trace"); gSay = getenv("SAY");
++    const bool traces = gTraces = argc > 1 && !strcmp(argv[1], "trace"); gSay = getenv("SAY");
+     const uint32_t from = getenv("SEED") ? uint32_t(atoi(getenv("SEED"))) : 1, to = getenv("SEED") ? from : traces ? 3000 : 6000;
+     if (traces) { for (uint32_t s = from; s <= to; ++s) { game(s, false); printf("%u %016llx %016llx %zu\n", s, (unsigned long long)gSum, (unsigned long long)gChecks, gDone.size()); } return !gBad.empty(); }
+     // The three places one by one: the frame goes while it waits for the panel, while the GPU copies it, and while a screenshot holds it back.
+@@ -323,7 +337,7 @@ int main(int argc, char **argv) {
+         run(2000000000); const uint64_t took = gDone.count(1) ? gDone[1] - from : 0; if (gDone.size() != gNumber || gHandedBack != 1 || took < 500000000 || took > 600000000) bad("one can never be drawn", seed, std::to_string(gDone.size()) + " done of " + std::to_string(gNumber) + ", the first after " + std::to_string(took / 1000000) + " ms"); }
+         gFails = 0; quiet("one can never be drawn", seed);
+         // The family is completing another one for a second: the head is neither lost nor shown without end.
+-        begin(seed); D->directOn = false; gCopies = false; gReuse = false; D->busy = true; submit(0); submit(1); run(1000000000); { const unsigned shown = gMaps; D->busy = false; run(300000000);
++        begin(seed); D->directOn = false; gCopies = seed & 1; gCopyFails = false; gEarly = 0; gReuse = false; D->busy = true; submit(0); submit(1); run(1000000000); { const unsigned shown = gMaps + gOffers; D->busy = false; run(300000000);
+         if (shown > 20 || gDone.size() != 2) bad("busy for a second", seed, std::to_string(gDone.size()) + " done of 2, " + std::to_string(shown) + " tries"); }
+         // One that waits on purpose is not one that failed: for its time, or for a screenshot.
+         begin(seed); D->directOn = false; gCopies = false; D->clients = D; D->gopTimedPresent = true; D->kickSwapQueue();
+@@ -331,8 +345,19 @@ int main(int argc, char **argv) {
+         if (gDone.count(1) != 1 || gDone[1] < from + 880000000 || gHandedBack) bad("due in 900 ms", seed, gDone.count(1) ? "shown after " + std::to_string((gDone[1] - from) / 1000000) + " ms" : "never shown"); }
+         begin(seed); if (gDirect) { submit(0); run(40000000); gReading = [] { gReading = nullptr; submit(-1); run(1000000000); if (gDone.count(2)) bad("a second's screenshot", 0, "drawn over"); }; D->snapshotLocked(); gReading = nullptr;
+         run(100000000); if (gDone.size() != 2 || gHandedBack) bad("a second's screenshot", seed, std::to_string(gDone.size()) + " done of 2"); }
++        // The last of those that wait is bright (dark), and a dark (bright) one is refused, or accepted and never queued, or queued: check() and queue()
++        // look at the state each time. When all are shown, the panel is as the last one queued says, and the standby has heard it once.
++        for (int last : {1, -1}) for (unsigned waiting : {1, 8}) {
++            begin(seed); D->directOn = false; gCopies = true; gCopyFails = false; gEarly = seed & 1; gReuse = seed & 2;
++            if (Request *r = check(last, false, true)) { bad("a frame of another size is taken", seed, ""); giveBack(r); }
++            submit(0); gCopyEnds = gNow + 100000000; while (D->queue.size() < waiting - 1) submit(1); submit(last);
++            if (Request *r = check(-last, false, true)) { bad("a frame of another size is taken", seed, ""); giveBack(r); }
++            if (Request *r = check(-last)) giveBack(r), ++gTaken;
++            run(300000000); if (D->queue.size() || gPanelBlanked != (last < 0) || native_legacy_panel_off != (last < 0) || gWakes) bad("the last one waits, another is not queued", seed, "the panel's state");
++            submit(-last); run(300000000); if (D->queue.size() || gPanelBlanked != (last > 0) || native_legacy_panel_off != (last > 0) || gWakes != (last < 0)) bad("the last one waits, another is queued", seed, "the panel's state");
++        }
+         // The one that is being copied is taken back, and the next one lies at its address: it is copied itself before it is done.
+-        begin(seed); D->directOn = false; gCopies = true; gCopyFails = false; gEarly = 0; gReuse = true;
++        begin(seed); D->directOn = false; gCopies = true; gCopyFails = false; gEarly = 0; gReuse = true; gNoID = seed & 1;
+         Request *old = submit(0); cancel(0); if (submit(1) != old) abort();
+         run(3500000); if (gDone.count(2) || !gCopyEnds) bad("the same address", seed, "done by another one's copy");
+         run(3000000); if (gDone.count(2) != 1) bad("the same address", seed, "not done");
+@@ -342,6 +367,7 @@ int main(int argc, char **argv) {
+     begin(1); D->directOn = false; gCopies = false; gRetirement = 0; submit(0); run(50000000); submit(1); run(50000000);
+     if (!D->transferred || D->queue.size() != 2) bad("retirement off", 0, "the first frame does not stay");
+     begin(1); D->directOn = false; gCopies = false; gRetirement = 0; gFails = 20; submit(0); run(9000000000); if (!D->transferred || D->queue.size() != 1 || gFails) bad("retirement off", 1, "the first frame, drawn late, does not stay");
++    begin(1); D->directOn = false; gCopies = false; gTransfer = 0; submit(0); run(2000000000); if (D->queue.size() != 1 || gHandedBack || gMaps) bad("transfers off", 1, "the first frame does not stay");
+     for (uint32_t s = from; s <= to; ++s) game(s, true);
+     if (!gBad.empty()) return 1;
+     puts("PASS: a frame the family takes away, by cancel or by another before it, or that cannot be drawn never stops the next ones");
+diff --git a/Test/check-scaled-swap.py b/Test/check-scaled-swap.py
+index 7ea929029dd6150a25f479b660aef57e1d14b6ec..4539b580a8747c7b3bcad2d8f0cb90eabcf1bf98 100644
+--- a/Test/check-scaled-swap.py
++++ b/Test/check-scaled-swap.py
+@@ -148,10 +148,8 @@ static inline bool nativeScanoutFormat(uint32_t f, uint32_t p) { return nativeBg
+ static uint32_t native_legacy_formats[10];
+ static uint32_t native_legacy_swapstat[16];
+ static uint32_t native_legacy_direct[14];
+-static uint32_t native_legacy_panel_off;
+ static uint64_t native_legacy_center_half[2];
+ static uint64_t native_legacy_early_retires;
+-static bool gPanelBlanked = false;
+ static void sheng_display_standby_notify(bool) {}
+ static void sheng_display_standby_wait_awake(void) {}
+ static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
+@@ -239,10 +237,9 @@ struct Display {
+     struct E1Snapshot {} pendingE1, stagedE1;
+     native_display::SnapshotPin snapshotPin;
+     static inline const char scanBlank = 0;
+-    unsigned handoffCalls = 0, flipCalls = 0, retireCalls = 0;
++    unsigned flipCalls = 0, retireCalls = 0;
+ 
+     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
+-    void handOffConsole() { ++handoffCalls; }
+     uint64_t queuedUs(const OriginalLegacySwapRequest *) const { return 1; }
+     void stat(unsigned i) { ++native_legacy_swapstat[i]; }
+     void note(unsigned, int, const OriginalLegacySwapRequest *) {}

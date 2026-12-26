@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 12:50:35 +0800
+Subject: [PATCH] NativeLegacyDisplay: no second try once the panel is to go
+ dark
+
+The try waited for the panel to wake, for a frame from before the display was switched off, and lit it again. sheng_display_standby_off_wanted() is
+asked first; the next submission goes on with the queue.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 4886383923eefac7f98aa235ef2ebd94814bc21e..ab1861fae33b994e5d5d08b9bc7ce36f12e759de 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -318,6 +318,7 @@ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+ static bool gPanelBlanked=false;   // the newest swap in the queue is a blank one; with none waiting, the last one was (track())
+ extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
+ extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
++extern "C" bool sheng_display_standby_off_wanted(void) __attribute__((weak_import));
+ extern "C" void native_legacy_swap_queued_observed(const void *request,const void *surface) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+ // swaps in the queue (at most 8 are counted) << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap queued, 2 fence wait
+@@ -1610,7 +1611,9 @@ public:
+         t->retried=true;retryTimer->setTimeoutUS(4000);
+     }
+     static void retryFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->retryTick();}
+-    void retryTick() {kickSwapQueue();}
++    // Not once the panel is to go dark, or the machine to sleep: drawing a frame wakes the panel, and an old one has no say in that. The next
++    // submission goes on with the queue.
++    void retryTick() {if(!&sheng_display_standby_off_wanted || !sheng_display_standby_off_wanted())kickSwapQueue();}
+     bool ready() const {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         return enabled==1 && logicalPM && bootMapping && primary;

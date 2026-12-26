@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 18:30:31 +0800
+Subject: [PATCH] macOS: a display mode for each refresh rate that the board
+ offers
+
+System Settings lists the rates. The panel, the tick and the refresh properties change together in the gate, and the call always succeeds, as
+in the OPPO Pad Mini's port (board/opd2515). A platform without native_legacy_panel_rate publishes and does what it did.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp     |  65 +++++++++---
+ Test/check-dropped-swap.py  |  19 +++-
+ Test/check-refresh-rates.py | 203 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 265 insertions(+), 22 deletions(-)
+ create mode 100644 Test/check-refresh-rates.py
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a633746965d81565b9f6506c9e51479f6adf60ae..a571c647f04ae8d962ef47c935996b06e4d6c690 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -462,6 +462,11 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
+ // copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
+ static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
+ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
++// The panel's other refresh rates, by index from 1 (0: none there, the same answer all through a boot), and the panel's change to one of them or
++// back to the boot's, which the platform makes by itself after the call.
++static constexpr unsigned kDisplayRates=8;
++extern "C" unsigned native_legacy_panel_rate(unsigned index) __attribute__((weak_import));
++extern "C" void native_legacy_panel_run(unsigned hz) __attribute__((weak_import));
+ #endif
+ class NativeLegacyDisplay;
+ static NativeLegacyDisplay *gDirectDisplay=nullptr;
+@@ -1636,8 +1641,8 @@ public:
+     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+-        unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
++        const unsigned boot=native_legacy_refresh_hz(),hz=vsyncHz?vsyncHz:boot;
++        if((hz<=60 && hz==boot) || hz>240)return true;
+         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+@@ -2431,36 +2436,48 @@ public:
+     static bool putPoint(OSDictionary *d,const char *key,uint32_t x,uint32_t y) {
+         OSDictionary *v=point(x,y);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
+     }
+-    // The display as macOS reads it: one timing element and one color element, the display attributes, the transport and the
++    // The rate of the display mode kDisplayTimingID+k, 0: no such mode. The first is the boot's.
++    static unsigned timingRate(unsigned k) {
++        if(k)return k<kDisplayRates && &native_legacy_panel_rate?native_legacy_panel_rate(k):0;
++        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return !hz || hz>240?60:hz;
++    }
++    // The display as macOS reads it: a timing element for each rate and one color element, the display attributes, the transport and the
+     // source and scaling limits, as the virtual-machine display (AppleParavirtDisplay) publishes them for its single mode.
+     // What is measured: the active size is the GOP mode this backend scans out, the refresh rate is the rate of its own refresh
+     // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
+     // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
+     // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
+     bool publishDisplayAttributes(uint32_t width,uint32_t height) {
+-        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+         uint8_t timingData[80]={};
+         uint32_t hTotal=width+160,vTotal=height+23;
+         auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
+         word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
+-        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
+-        word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+-        OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
++        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);
+         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
+         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
+         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
+         OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
+         bool done=false;
+         do {
+-            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
++            if(!color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
+                !colors || !timings || !timingColors)break;
+-            auto ident=[](OSObject *element,uint64_t id){
+-                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
++            auto ident=[](OSObject *element,uint64_t id,uint32_t score){
++                auto base=reinterpret_cast<uint8_t *>(element);
+                 memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
+             };
+-            ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+-            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
+-            native_legacy_ioav_timing_colors(timing,timingColors);
++            ident(color,kDisplayColorID,kDisplayColorID);
++            if(!colors->setObject(color) || !timingColors->setObject(color))break;
++            bool timed=true;
++            for(unsigned k=0;timed && k<kDisplayRates;++k) {   // they differ in the rate alone; the boot's scores highest, macOS takes it unless it has saved another
++                const unsigned hz=timingRate(k);
++                if(!hz)continue;
++                word(56,hz<<16);word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
++                OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
++                timed=timing && timings->setObject(timing);
++                if(timed){ident(timing,kDisplayTimingID+k,(uint32_t)kDisplayTimingID-k);native_legacy_ioav_timing_colors(timing,timingColors);}
++                OSSafeReleaseNULL(timing);
++            }
++            if(!timed)break;
+             if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
+                !putString(product,"ProductName","UniXNU Display"))break;
+             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
+@@ -2487,7 +2504,7 @@ public:
+         } while(false);
+         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
+         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
+-        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
++        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);
+         return done;
+     }
+     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
+@@ -2596,17 +2613,31 @@ public:
+         thread_terminate(current_thread());
+     }
+     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
+-    // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
+-    // above; the active size stays the GOP mode the backend scans out.
++    // the display up, implemented as the virtual-machine display does. The mode is the color element and one of the timing elements
++    // published above; the active size stays the GOP mode the backend scans out.
+     // Real Apple Silicon Macs report 0 (no color remap); a non-zero value makes QuartzCore's IOMFBDisplay::copy_surface()
+     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
+     uint32_t colorRemapMode=0;
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
++        unsigned hz=timingRate(timingID-(uint32_t)kDisplayTimingID);
++        if(colorID!=kDisplayColorID || !hz)return kIOReturnBadArgument;
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
++        // This is the client's thread; the tick and the swaps are the work loop's. Never an error for a mode of ours: QuartzCore aborts on one.
++        if(IOWorkLoop *loop=vsyncTimer && hz!=vsyncHz?getWorkLoop():nullptr)loop->runAction([](OSObject *owner,void *rate,void *,void *,void *)->IOReturn {
++            static_cast<NativeLegacyDisplay *>(owner)->runAt(*static_cast<unsigned *>(rate));return kIOReturnSuccess;
++        },this,&hz);
+         return kIOReturnSuccess;
+     }
++    // The panel, the tick and the refresh properties at another rate (OPPO Pad Mini's port, board/opd2515, BSD-2-Clause-Patent).
++    void runAt(unsigned hz) {
++        if(!vsyncTimer || hz==vsyncHz)return;
++        if(&native_legacy_panel_run)native_legacy_panel_run(hz);
++        vsyncHz=hz;nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
++        if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
++        vsyncPllAnchor=0;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
++        (void)native_legacy_set_refresh_properties(this);
++    }
+     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
+     // No gamma or color-matrix hardware: the scanout is the surface as given. By default (legacy-hw-color=1),
+     // accept gamma and color-matrix calls with kIOReturnSuccess (as Apple's virtual-machine display does):
+diff --git a/Test/check-dropped-swap.py b/Test/check-dropped-swap.py
+index 998ce1af944a25037ec9d938fd1e17e8370f0be1..22bcffe23df389be03fc1b04e83815294d4a05ab 100644
+--- a/Test/check-dropped-swap.py
++++ b/Test/check-dropped-swap.py
+@@ -5,9 +5,10 @@ swap that the family takes away while it is on its way must not stop the ones be
+ that could not be drawn once. A frame that is not queued changes neither the panel's state nor who draws the console, none is completed that was
+ not drawn, and the panel is told to go dark only when the newest frame is dark. One of another size than the panel's goes to the GPU too, and one that
+ the GPU loses is drawn by the CPU, once the GPU has stopped.
+-usage: [BOARD=PACKAGE] check-dropped-swap.py [SOURCE [trace]]
++usage: [BOARD=PACKAGE] [RATES=1] check-dropped-swap.py [SOURCE [trace]]
+ With BOARD, UniXNU's package directory, the panel's standby is the real one (WujiDisplayStandby.cpp, LegacyDisplayProbe.cpp; its thread is a model
+ around the real plan), and more is asked of it.
++With RATES, macOS changes the display's refresh rate in the middle of the games, and the panel follows some frames later.
+ With trace, only games in which the family takes nothing away: one line for each, the sum of every call the driver made, in order, with its
+ arguments and time; what validateSwap() reports for the statistics; how many frames are done; what the standby was told and when, off + and on -; and
+ how often the last frame was drawn again after the GPU had lost it (with NOFAIL it loses none).
+@@ -28,7 +29,7 @@ head = cut('extern "C" __attribute__((noreturn)) void native_legacy_backend_guar
+ body = '\n'.join([cut('    bool transferred=false;\n', '    void startDirect() {'), cut('    void snapshotLocked() {', '    void startVsync() {'),
+                   cut('    bool kicking=false,rekick=false;', '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n    // macOS: the family calls this slot (notify_swap_done_gated)'),
+                   cut('    bool validateSwap(', '    // The original slot-188 caller'), cut('    void stopVsync() {', 'public:'), *([cut('    void gpuComplete(uint64_t', '    void free() override')] if numbered else []), cut('    void stop(IOService *provider)', '    // The panel is already lit by the firmware'),
+-                  cut('    IOReturn setPowerState(', '    // The explicit offline system-client')])
++                  cut('    IOReturn setPowerState(', '    // The explicit offline system-client')] + ([cut('    void runAt(', '    IOReturn setDisplayDevice(')] if os.environ.get('RATES') else []))
+ body = re.sub(r'__asm__ volatile\("isb[^;]*?\((\w+)\)\);', r'\1=mach_absolute_time();', body)
+ head, body = (re.sub(r'__asm__ volatile\("dsb sy" ::: "memory"\);', '', t).replace(' override', '') for t in (head, body))
+ 
+@@ -175,6 +176,11 @@ struct IOMobileFramebufferLegacy : IOService {
+         current = queue[0]; queue.erase(queue.begin()); return true;
+     }
+ };
++static uint64_t gPeriod = 8333333, gNewPeriod, gNewAt;    // the panel's refresh; and the one it takes up then
++#ifdef RATES
++extern "C" void native_legacy_panel_run(unsigned hz) { gNewPeriod = 1000000000ull / hz; gNewAt = gNow + 60000000; }
++extern "C" bool native_legacy_set_refresh_properties(void *) { return true; }
++#endif
+ #include "head.inc"
+ static IOWorkLoop gLoop; static uint32_t gRegs[0x16000 / 4]; static std::vector<uint8_t> gBoot(W * H * 4); static IOMemoryMap gBootMap;
+ struct NativeLegacyDisplay;
+@@ -327,7 +333,7 @@ static void run(uint64_t ns) {                   // time goes by: the panel take
+         for (uint64_t t : {gLatch.at, gFence.at, gVsync.at, gRetry.at, gCopyEnds, gPanel, standbyAt()}) if (t && t < next) next = t;
+         if (next > gNow) gNow = next;
+         if (const uint64_t t = standbyAt(); t && t <= gNow) standbyStep();
+-        while (gPanel <= gNow) { gPanel += 8333333; gRegs[0x15018 / 4] = 0; }
++        while (gPanel <= gNow) { if (gNewAt && gNewAt <= gPanel) { gPeriod = gNewPeriod; gNewAt = 0; } gPanel += gPeriod; gRegs[0x15018 / 4] = 0; }
+         if (gLatch.at && gLatch.at <= gNow) { gLatch.at = 0; D->latchTick(); }
+         if (gFence.at && gFence.at <= gNow) { gFence.at = 0; D->fenceTick(false); }
+         if (gVsync.at && gVsync.at <= gNow) { gVsync.at = 0; D->vsyncTick(); }
+@@ -345,7 +351,7 @@ static void begin(uint32_t seed) {
+     const unsigned way = any(4); gDirect = way == 0 || way == 3; gCopies = way != 2; gEarly = any(3) != 0; gCopyFails = !any(4) && !getenv("NOFAIL"); gRetirement = gTransfer = 1; gPanelBlanked = false; native_legacy_panel_off = 0; gReuse = any(2);
+     static char *room; if (!room) room = static_cast<char *>(malloc(sizeof(NativeLegacyDisplay))); else D->~NativeLegacyDisplay();
+     memset(room, 0, sizeof(NativeLegacyDisplay)); D = new (room) NativeLegacyDisplay;
+-    static uint64_t pages[8192];
++    gPeriod = 8333333; gNewAt = 0; static uint64_t pages[8192];
+     D->directPages = pages; D->mdp = gRegs; D->vsyncTimer = &gVsync; D->vsyncInterval = 8333333; D->vsyncHz = 120; D->latchLeadAbs = 300000; D->latchPollAbs = 150000; D->vsyncPllMaxSlew = 500000; D->gopVsyncPll = any(2); D->gopLatch2Stage = any(2);
+     D->scanReturn.reset(); D->snapshotPin = {}; standbyBegin();
+     if (gDirect) { D->latchTimer = &gLatch; D->fenceTimer = &gFence; D->gopSurfaceFence = any(2); D->gopDirectPipeline = any(3) != 0; D->directOn = true; gDirectDisplay = D; }
+@@ -412,6 +418,9 @@ static void game(uint32_t seed, bool taking) {
+         else if (what == 12 && taking) { if (D->queue.size() == 2) std::swap(D->queue[0], D->queue[1]); }
+         else if (what == 13 && !asked.empty()) { Request *r = asked.back(); asked.pop_back(); if (any(4)) queue(r); else { ++gTaken; giveBack(r); } }    // or refused by the family
+         else if (what == 14 && taking && !any(4)) { gUntaken = !any(3); D->cancelSwapsAfterTimeout(); gUntaken = false; gForgot = true; while (cancel(0, false)) {} if (remembered(D, false)) bad("the queue is emptied", seed, "some are remembered"); }    // its last client goes: no kick
++#ifdef RATES
++        if (!any(6)) { static const unsigned hz[] = {120, 144, 165, 60}; D->runAt(hz[any(4)]); }
++#endif
+         run(any(9) * 1000000ull);
+     }
+     for (Request *r : asked) queue(r);
+@@ -650,5 +659,5 @@ with tempfile.TemporaryDirectory(prefix='gop-dropped-swap-') as directory:
+     root = Path(directory)
+     (root / 'head.inc').write_text(head); (root / 'body.inc').write_text(body); (root / 'board.inc').write_text(board); (root / 'test.cpp').write_text(harness)
+     subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O1', '-g', '-w', '-fno-delete-null-pointer-checks', '-fsanitize=address,undefined', '-fno-sanitize=alignment,vptr',
+-                    '-fno-sanitize-recover=undefined', *(['-DBOARD'] if board else []), *(['-DNUMBERED'] if numbered else []), '-I', str(repo), '-I', str(root), str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
++                    '-fno-sanitize-recover=undefined', *(['-DBOARD'] if board else []), *(['-DRATES'] if os.environ.get('RATES') else []), *(['-DNUMBERED'] if numbered else []), '-I', str(repo), '-I', str(root), str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
+     sys.exit(subprocess.run([str(root / 'test'), *sys.argv[2:]]).returncode)
+diff --git a/Test/check-refresh-rates.py b/Test/check-refresh-rates.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..04111adbff14be5839c740086cacc59a450034ae
+--- /dev/null
++++ b/Test/check-refresh-rates.py
+@@ -0,0 +1,203 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""The display's refresh rates: NativeLegacyDisplay's own publishDisplayAttributes, setDigitalOutMode and getRefreshAttributes on made-up IOKit classes, under
++ASan/UBSan. usage: check-refresh-rates.py [NativeLegacyDisplay.cpp [dump]]. dump: what a platform without other rates publishes and does, to compare two sources."""
++from pathlib import Path
++import subprocess, sys, tempfile
++
++source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'NativeLegacyDisplay.cpp'
++text = source.read_text()
++
++def member(head):
++    assert text.count(head) == 1, head
++    s = text[text.index(head):]
++    return s[:s.index('\n    }\n') + 7].replace(' override', '')
++
++heads = ['    static bool putNumber(', '    static bool putString(', '    static OSDictionary *point(', '    static bool putPoint(', '    bool publishDisplayAttributes(',
++         '    IOReturn setDigitalOutMode(', '    bool getRefreshAttributes(']
++new = '    static unsigned timingRate(' in text
++if new:
++    heads += ['    static unsigned timingRate(', '    void runAt(']
++    first = text.index('static constexpr unsigned kDisplayRates')
++    outside = text[first:text.index('#endif', first)].replace('weak_import', 'weak')
++else:
++    outside = ''
++methods = ''.join(member(h) for h in heads)
++
++harness = r'''
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++using IOReturn = int32_t;
++typedef uint32_t UInt32;
++static constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = -536870206;
++static int gLive, gFail = -1, gCalls;                // so many objects; the gFail-th call that makes one gives none
++static bool none() {return gCalls++ == gFail;}
++struct OSObject {
++    int refs = 1; uint8_t raw[32] = {};
++    OSObject() {++gLive;}
++    virtual ~OSObject() {--gLive;}
++    void retain() {++refs;}
++    void release() {if (!--refs) delete this;}
++    virtual std::string text() const {return "?";}
++};
++template <class T> static T *made(T *t) {if (none()) {t->release(); return nullptr;} return t;}
++#define OSSafeReleaseNULL(x) do {if (x) (x)->release(); (x) = nullptr;} while (0)
++struct OSBoolean : OSObject {bool v; OSBoolean(bool b) : v(b) {--gLive;} std::string text() const override {return v ? "true" : "false";}};
++static OSBoolean *const kOSBooleanTrue = new OSBoolean(true), *const kOSBooleanFalse = new OSBoolean(false);
++struct OSNumber : OSObject {
++    uint64_t v; unsigned bits;
++    static OSNumber *withNumber(uint64_t v, unsigned bits) {auto *n = new OSNumber; n->v = v; n->bits = bits; return made(n);}
++    std::string text() const override {return std::to_string(v) + ":" + std::to_string(bits);}
++};
++struct OSString : OSObject {
++    std::string v;
++    static OSString *withCString(const char *c) {auto *n = new OSString; n->v = c; return made(n);}
++    std::string text() const override {return v;}
++};
++struct OSDictionary : OSObject {
++    std::map<std::string, OSObject *> all;
++    static OSDictionary *withCapacity(unsigned) {return made(new OSDictionary);}
++    bool setObject(const char *k, OSObject *o) {assert(o); o->retain(); if (all[k]) all[k]->release(); all[k] = o; return true;}
++    ~OSDictionary() {for (auto &[k, o] : all) o->release();}
++    std::string text() const override {std::string s = "{"; for (auto &[k, o] : all) s += k + "=" + o->text() + " "; return s + "}";}
++};
++struct OSArray : OSObject {
++    std::vector<OSObject *> all;
++    static OSArray *withCapacity(unsigned) {return made(new OSArray);}
++    bool setObject(OSObject *o) {if (none()) return false; o->retain(); all.push_back(o); return true;}
++    ~OSArray() {for (auto *o : all) o->release();}
++    std::string text() const override {std::string s = "["; for (auto *o : all) s += o->text() + " "; return s + "]";}
++};
++struct Element : OSObject {                          // of IOAVFamily: ID at 16, score at 24
++    std::string made; OSArray *colors = nullptr;
++    ~Element() {if (colors) colors->release();}
++    uint64_t id() const {uint64_t v; memcpy(&v, reinterpret_cast<const uint8_t *>(this) + 16, 8); return v;}
++    uint32_t score() const {uint32_t v; memcpy(&v, reinterpret_cast<const uint8_t *>(this) + 24, 4); return v;}
++    std::string text() const override {return "id " + std::to_string(id()) + " score " + std::to_string(score()) + " " + made + (colors ? colors->text() : "");}
++};
++extern "C" OSObject *native_legacy_ioav_timing(const void *data, uint32_t type, uint32_t standard) {
++    auto *e = new Element; uint32_t w[20]; memcpy(w, data, 80);
++    e->made = "timing " + std::to_string(type) + "/" + std::to_string(standard);
++    for (uint32_t v : w) e->made += " " + std::to_string(v);
++    return made<OSObject>(e);
++}
++extern "C" OSObject *native_legacy_ioav_color(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, bool, const void *, const void *, const void *, const void *) {
++    auto *x = new Element; char t[80]; snprintf(t, sizeof t, "color %u %u %u %u %u %u", a, b, c, d, e, f); x->made = t; return made<OSObject>(x);
++}
++extern "C" void native_legacy_ioav_timing_colors(OSObject *t, OSArray *c) {c->retain(); static_cast<Element *>(t)->colors = c;}
++static constexpr unsigned kIOAVElementID = 16, kIOAVElementScore = 24;
++static constexpr uint64_t kDisplayColorID = 100, kDisplayTimingID = 1000;
++static std::map<std::string, unsigned> gArgs;
++static bool PE_parse_boot_argn(const char *n, void *to, int size) {assert(size == 4); auto i = gArgs.find(n); if (i == gArgs.end()) return false; memcpy(to, &i->second, 4); return true;}
++extern "C" unsigned native_legacy_refresh_hz(void) {unsigned hz = 0; PE_parse_boot_argn("vsync", &hz, sizeof hz); return hz;}
++static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {*t = ns * 24 / 1000;}
++extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz) {printf("observed %u %u\n", event, hz);}
++extern "C" bool native_legacy_set_refresh_properties(void *display);
++OUTSIDE
++static bool gInGate; static int gEntered;
++struct IOWorkLoop {
++    IOReturn runAction(IOReturn (*f)(OSObject *, void *, void *, void *, void *), OSObject *o, void *a) {
++        assert(!gInGate); gInGate = true; ++gEntered; const IOReturn r = f(o, a, nullptr, nullptr, nullptr); gInGate = false; return r;}
++};
++struct IOMobileFramebufferLegacy : OSObject {        // the family's slot 301: 1/60 s to 1/24 s
++    bool getRefreshAttributes(uint64_t *w, bool) {if (w) {w[0] = 71582788; w[1] = 400000; w[2] = 178956970; w[3] = 1000000; w[4] = 7;} return true;}
++};
++struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
++    IOWorkLoop loop;
++    IOWorkLoop *getWorkLoop() {return &loop;}
++    std::map<std::string, std::string> props;
++    bool setProperty(const char *k, OSObject *o) {props[k] = o->text(); return true;}
++    bool setProperty(const char *k, uint64_t v, unsigned bits) {props[k] = std::to_string(v) + ":" + std::to_string(bits); return true;}
++    void getDisplayDimensions(uint32_t *w, uint32_t *h) {*w = 1600; *h = 2560;}
++    IOReturn getDotPitch(uint32_t *p) {*p = 317; return kIOReturnSuccess;}
++    void *vsyncTimer = nullptr;
++    unsigned vsyncHz = 0;
++    uint64_t vsyncInterval = 0, vsyncPllMaxSlew = 0, vsyncPllAnchor = 5, measuredPeriod = 6, lastConfirmedLatchAbs = 7;
++    struct {int span = 8; void reset() {assert(gInGate); span = 0;}} periodEst;
++    void startVsync() {unsigned hz = native_legacy_refresh_hz(); if (!hz) return; vsyncHz = hz; vsyncTimer = this; nanoseconds_to_absolutetime(1000000000ull / hz, &vsyncInterval); nanoseconds_to_absolutetime(500000, &vsyncPllMaxSlew);}
++METHODS
++    void show(const char *what) {
++        printf("%s: hz %u interval %llu slew %llu anchor %llu period %llu span %d last %llu, %d times in the gate\n", what, vsyncHz, (unsigned long long)vsyncInterval, (unsigned long long)vsyncPllMaxSlew,
++               (unsigned long long)vsyncPllAnchor, (unsigned long long)measuredPeriod, periodEst.span, (unsigned long long)lastConfirmedLatchAbs, gEntered);
++        for (auto &[k, v] : props) printf("  %s = %s\n", k.c_str(), v.c_str());
++    }
++};
++static uint64_t gWords[5]; static int gPublished;
++extern "C" bool native_legacy_set_refresh_properties(void *display) {++gPublished; return static_cast<NativeLegacyDisplay *>(display)->getRefreshAttributes(gWords, false);}
++#ifdef RATES
++static unsigned gRates; static std::vector<unsigned> gRuns;
++extern "C" unsigned native_legacy_panel_rate(unsigned k) {static const unsigned hz[] = {120, 144, 165, 60}; return k < 4 && gRates >> k & 1 ? hz[k] : 0;}
++extern "C" void native_legacy_panel_run(unsigned hz) {assert(gInGate); gRuns.push_back(hz);}
++static size_t count(const std::string &s, const char *what) {size_t n = 0; for (size_t at = 0; (at = s.find(what, at)) != std::string::npos; ++at) ++n; return n;}
++#endif
++int main() {
++#ifdef DUMP
++    for (unsigned vsync : {120u, 60u, 0u, 300u}) for (unsigned locked : {1u, 0u}) {
++        gArgs = {{"vsync-fixed", locked}};
++        if (vsync) gArgs["vsync"] = vsync;
++        NativeLegacyDisplay d; gEntered = 0;
++        if (vsync <= 240) d.startVsync();
++        printf("vsync %u fixed %u: %d\n", vsync, locked, d.publishDisplayAttributes(1600, 2560));
++        for (unsigned id : {999u, 1000u, 1001u, 1002u, 1003u, 1004u, 1008u, 0u}) printf("%u -> %d\n", id, d.setDigitalOutMode(100, id));
++        printf("color -> %d\n", d.setDigitalOutMode(101, 1000));
++        {uint64_t w[5]; d.getRefreshAttributes(w, false); for (uint64_t v : w) printf("%llu ", (unsigned long long)v); d.getRefreshAttributes(w, true); for (uint64_t v : w) printf("%llu ", (unsigned long long)v);}
++        d.show("");
++    }
++#else
++    gArgs = {{"vsync", 120}, {"vsync-fixed", 1}};
++    static const unsigned hz[] = {120, 144, 165, 60};
++    for (gRates = 0; gRates < 16; ++gRates) {
++        NativeLegacyDisplay d; d.startVsync();
++        assert(d.publishDisplayAttributes(1600, 2560));
++        const std::string t = d.props["TimingElements"];
++        assert(count(t, "id ") - count(t, "id 100 ") == 1u + __builtin_popcount(gRates >> 1));
++        for (unsigned k = 0; k < 8; ++k) {
++            const bool there = !k || (k < 4 && gRates >> k & 1);
++            char want[200];
++            if (k < 4) {
++                snprintf(want, sizeof want, "id %u score %u timing 2/4 0 1760 1600 32 80 48 0 1 0 2583 2560 6 14 3 %u 0 0 %u 0 0", 1000 + k, 1000 - k, hz[k] << 16, 1760u * 2583u * hz[k]);
++                assert(count(t, want) == there);
++            }
++            const auto before = d.props;
++            const int entered = gEntered;
++            gRuns.clear(); gPublished = 0;
++            assert(d.setDigitalOutMode(101, 1000 + k) == kIOReturnBadArgument && d.props == before);
++            assert(d.setDigitalOutMode(100, 1000 + k) == (there ? kIOReturnSuccess : kIOReturnBadArgument));   // what is published is never refused
++            if (!there) {assert(d.props == before && gEntered == entered && gRuns.empty()); continue;}
++            assert(d.props["DPTimingModeId"] == std::to_string(1000 + k) + ":32" && d.props["DisplayWidth"] == "1600:32" && d.props["DisplayHeight"] == "2560:32" && d.vsyncHz == hz[k]);
++            if (!k) {assert(gEntered == entered && gRuns.empty() && d.vsyncPllAnchor == 5); continue;}          // as it was
++            assert(gEntered == entered + 1 && gRuns == std::vector<unsigned>{hz[k]} && gPublished == 1);
++            uint64_t ticks; nanoseconds_to_absolutetime(1000000000ull / hz[k], &ticks);
++            assert(d.vsyncInterval == ticks && !d.vsyncPllAnchor && !d.measuredPeriod && !d.lastConfirmedLatchAbs && !d.periodEst.span && d.vsyncPllMaxSlew == 12000);
++            assert(gWords[0] == (1ull << 32) / hz[k] && gWords[2] == gWords[0] && gWords[3] == gWords[1] && gWords[1] + 1 >= ticks && gWords[1] <= ticks + 1 && gWords[4] == 7);   // one fixed rate, 60 too
++            assert(!d.setDigitalOutMode(100, 1000 + k) && gRuns.size() == 1);                                      // another size at the same rate
++        }
++        gRuns.clear();
++        assert(!d.setDigitalOutMode(100, 1000) && d.vsyncHz == 120 && gRuns.size() == (gRates > 1));
++    }
++    gRates = 15;
++    {NativeLegacyDisplay d; assert(!d.setDigitalOutMode(100, 1001) && gRuns.size() == 1 && !d.vsyncHz);}         // no tick: nothing to change
++    const int live = gLive;                              // whatever cannot be made: not published, nothing leaks
++    for (gFail = 0;; ++gFail) {
++        gCalls = 0;
++        NativeLegacyDisplay d;
++        const bool ok = d.publishDisplayAttributes(1600, 2560);
++        if (gCalls <= gFail) {assert(ok); break;}
++        assert(!ok && d.props.empty());
++    }
++    assert(gLive == live && gFail > 50);
++    fprintf(stderr, "PASS: 16 sets of rates, %d failures on the way\n", gFail);
++#endif
++}
++'''
++dump = len(sys.argv) > 2
++with tempfile.TemporaryDirectory() as d:
++    c = Path(d) / 'rates.cpp'
++    c.write_text(harness.replace('OUTSIDE', outside).replace('METHODS', methods))
++    subprocess.run(['clang++', '-std=c++20', '-O1', '-g', '-w', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-sanitize=vptr', '-DDUMP' if dump else '-DRATES', str(c), '-o', f'{d}/t'], check=True)
++    sys.exit(subprocess.run([f'{d}/t'], stdout=None if dump else subprocess.DEVNULL).returncode)

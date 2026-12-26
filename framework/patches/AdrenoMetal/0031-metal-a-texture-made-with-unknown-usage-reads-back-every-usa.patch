@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:14:26 +0800
+Subject: [PATCH] metal: a texture made with unknown usage reads back every
+ usage
+
+QuartzCore makes a drawable that is not framebufferOnly with usage 0 and leaves
+it to the driver; Core Image refuses a destination without ShaderWrite, so
+Photo Booth stayed black. Apple's driver answers 0x17.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index ca6b08a1f7776ba5e4d68bb82aa89ea7345fae07..84e97bec70c72c2d30e6de7e2b01234edad3a456 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1984,7 +1984,12 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+ - (NSUInteger)mipmapLevelCount {return _descriptor.levels;}
+ - (NSUInteger)sampleCount {return _descriptor.samples;}
+ - (NSUInteger)arrayLength {return _descriptor.array_length;}
+-- (MTLTextureUsage)usage {return (MTLTextureUsage)_descriptor.usage;}
++// Unknown (0) reads back as every usage, as on Apple's drivers: QuartzCore makes a drawable that is not framebufferOnly with 0, and Core
++// Image refuses a destination whose usage has no ShaderWrite (Photo Booth stayed black).
++- (MTLTextureUsage)usage {
++ return _descriptor.usage?(MTLTextureUsage)_descriptor.usage:
++  MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
++}
+ - (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)_descriptor.options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_descriptor.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_descriptor.options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+@@ -4002,7 +4007,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+  if(drawStatsOn())[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
+  static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
+  const bool captureInput=stage==2 && captureInputs;
+- if(texture && ((stage==0 && (texture.usage&MTLTextureUsageShaderWrite)) || captureInput) && dumpMaybe(_commandBuffer)) {
++ if(texture && ((stage==0 && (((NBTexture *)texture).descriptor.usage&MTLTextureUsageShaderWrite)) || captureInput) && dumpMaybe(_commandBuffer)) {
+   if(!_dumpEntries)_dumpEntries=[NSMutableArray array];
+   if(!_commandBuffer.dumpTargets)_commandBuffer.dumpTargets=[NSMutableArray array];
+   const NSUInteger before=_commandBuffer.dumpTargets.count;
+@@ -4018,9 +4023,10 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+   NBTexture *nt=(NBTexture *)texture;
+   tHandle=nt.handle;
+   [_commandBuffer own:texture];
+-  if(texture.usage&(MTLTextureUsageShaderWrite|MTLTextureUsageShaderAtomic))
++  const uint64_t usage=nt.descriptor.usage;   // as asked for: 0 is a write only in a kernel
++  if(usage&(MTLTextureUsageShaderWrite|MTLTextureUsageShaderAtomic))
+    [_commandBuffer noteSurfaceWrite:nt bumpSeed:YES];
+-  else if(texture.usage==MTLTextureUsageUnknown)
++  else if(usage==MTLTextureUsageUnknown)
+    [_commandBuffer noteSurfaceWrite:nt bumpSeed:(stage==0)];
+   if(IOSurfaceRef surf=nt.surface) {
+    [_commandBuffer.surfaces addObject:texture];

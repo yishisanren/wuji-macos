@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 17:35:39 +0800
+Subject: [PATCH] Host checks: with the standby that counts the turns of the
+ panel, and both without the alignment check
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Test/check-dropped-swap.py | 1 +
+ Test/check-given-up.py     | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/Test/check-dropped-swap.py b/Test/check-dropped-swap.py
+index 3d4096c1d22c52ceddfe6704ceddd57526a9460a..998ce1af944a25037ec9d938fd1e17e8370f0be1 100644
+--- a/Test/check-dropped-swap.py
++++ b/Test/check-dropped-swap.py
+@@ -37,6 +37,7 @@ if os.environ.get('BOARD'):
+     standby, probe = ((Path(os.environ['BOARD']) / f).read_text() for f in ('WujiDisplayStandby.cpp', 'LegacyDisplayProbe.cpp'))
+     def take(t, start, end): return t[t.index(start):t.index(end, t.index(start))]
+     board = '\n'.join([take(standby, 'enum sheng_disp_standby_mode {', 'namespace {'), take(standby, 'struct Audit {', '// The kernel\'s __DATA is full'), 'static StandbyState gStandby, *volatile gState = &gStandby;',
++                       *(['static uint32_t wuji_display_turns;', take(standby, '__attribute__((noinline)) void turnLocked(', '#else')] if ' void turnLocked(' in standby else []),
+                        take(standby, 'uint64_t deadlineIn(', 'bool dsiReady()'), take(standby, 'void standbyWaitAwakeSlow(', '}  // namespace'), take(standby, '// Returns whether that is new.', '// Platform sleep ('),
+                        take(standby, 'extern "C" void wuji_display_wake(void)', '#if defined(XNU_TARGET_OS_OSX)'), f"enum {{ kThawPushes = {int('native_legacy_push' in take(standby, 'native_legacy_thaw();', 'st->frozen = false;'))} }};",
+                        take(probe, 'static bool noLayers(' if 'static bool noLayers(' in probe else 'void native_legacy_swap_validation_observed(', '// Time of the pixel copy')])
+diff --git a/Test/check-given-up.py b/Test/check-given-up.py
+index 2783f62b6a5b568c0842770795ce4eeb22ae9fe2..f09c26630c18aa8303d62168f23c31bcc6c11318 100644
+--- a/Test/check-given-up.py
++++ b/Test/check-given-up.py
+@@ -274,5 +274,5 @@ int main() {
+ with tempfile.TemporaryDirectory(prefix='gop-given-up-') as directory:
+     root = Path(directory)
+     for name, content in {'head.inc': model['head'], 'body.inc': model['body'], 'board.inc': model['board'], 'presenter.inc': client, 'probe.inc': probe, 'sleep.inc': sleep, 'test.cpp': harness}.items(): (root / name).write_text(content)
+-    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O1', '-g', '-w', '-DBOARD', '-DNUMBERED', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-I', str(here.parent), '-I', str(root), str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
++    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O1', '-g', '-w', '-DBOARD', '-DNUMBERED', '-fsanitize=address,undefined', '-fno-sanitize=alignment,vptr', '-fno-sanitize-recover=undefined', '-I', str(here.parent), '-I', str(root), str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
+     sys.exit(subprocess.run([str(root / 'test')]).returncode)

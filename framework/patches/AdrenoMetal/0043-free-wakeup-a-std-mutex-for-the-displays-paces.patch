@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Fri, 25 Dec 2026 16:55:09 +0800
+Subject: [PATCH] free wakeup: a std::mutex for the displays' paces
+
+With <os/lock.h> in the file the test thread's return of nullptr is refused (-Wnonnull).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeAdrenoMetalPlugin.mm | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index ffabc626835732280686f0edebf46fd13ecb729a..cbf84005201d5c6f9d6e9216ec5862fc43cf9c5f 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -963,8 +963,8 @@ static id deviceForPort(unsigned port) {
+ #if TARGET_OS_OSX
+ #include <objc/runtime.h>
+ #include <mach/mach_time.h>
+-#include <os/lock.h>
+ #include <atomic>
++#include <mutex>
+ #include "FrameWakeup.h"
+ // WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), each behind its boot argument.
+ //
+@@ -997,7 +997,7 @@ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
+ // Settings; without one the grid's answer stands too. The arithmetic, for each display apart, is in FrameWakeup.h.
+ // DroidVM: a heavy window drag from 60 to 96 frames a second.
+ static FramePaces gPaces;
+-static os_unfair_lock gPacesLock = OS_UNFAIR_LOCK_INIT;
++static std::mutex gPacesLock;
+ static double hostSeconds(uint64_t t) {
+     static mach_timebase_info_data_t base;
+     if (!base.denom) mach_timebase_info(&base);
+@@ -1021,20 +1021,21 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+     static auto frameTime = reinterpret_cast<uint64_t (*)(id, SEL)>(method_getImplementation(frame));
+     static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+     method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id self, void *update, uint64_t software) {
+-        os_unfair_lock_lock(&gPacesLock);
+-        frameBegan(gPaces.of((uintptr_t)(__bridge void *)self), hostSeconds(mach_absolute_time()));
+-        os_unfair_lock_unlock(&gPacesLock);
++        {
++            std::lock_guard<std::mutex> guard(gPacesLock);
++            frameBegan(gPaces.of((uintptr_t)(__bridge void *)self), hostSeconds(mach_absolute_time()));
++        }
+         return beginOriginal(self, beginSel, update, software);
+     }));
+     method_setImplementation(wake, imp_implementationWithBlock(^double(id self) {
+         const double grid = wakeGrid(self, wakeSel), own = hostSeconds(frameTime(self, frameSel));   // both take the display's lock: before ours
+         const unsigned us = (unsigned)(own * 1e6);
+-        os_unfair_lock_lock(&gPacesLock);
++        gPacesLock.lock();
+         FramePace &pace = gPaces.of((uintptr_t)(__bridge void *)self);
+         const double at = frameWakeup(pace, grid, own, hostSeconds(mach_absolute_time()));
+         const bool changed = pace.told != us;
+         pace.told = us;
+-        os_unfair_lock_unlock(&gPacesLock);
++        gPacesLock.unlock();
+         static std::atomic<unsigned> lines{0};       // the first 16 changes go to the log
+         if (changed && lines.fetch_add(1, std::memory_order_relaxed) < 16)
+             os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: a refresh is %.2f ms%{public}s", own * 1e3, frameRefresh(own) ? "" : ": left to QuartzCore");

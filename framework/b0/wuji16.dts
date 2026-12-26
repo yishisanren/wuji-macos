@@ -1,0 +1,7 @@
+/include/ "wuji.dts"
+
+// TB324ZC 16 GB: the DRAM below 4 GiB only. The kernel takes adopted memory from this range alone (arm_vm_init.c) and maps all of it as
+// memory, so it must not reach the PCIe registers at 0x400000000. The window lies above it, where DarwinBoot found it.
+&{/memory@0} {
+    reg = <0x0 0xb0000000 0x0 0x50000000>;
+};

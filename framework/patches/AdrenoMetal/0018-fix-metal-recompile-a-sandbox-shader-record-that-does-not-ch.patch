@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:28:12 +0800
+Subject: [PATCH] fix(metal): recompile a sandbox shader record that does not
+ check out
+
+read() refused a damaged record but left its key in the index, so write() took it for present and the shader was compiled again in every
+process, for good.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ SandboxShaderPack.h               | 14 +++++++++++---
+ tests/sandbox_shader_pack_test.mm | 12 ++++++++++++
+ 2 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/SandboxShaderPack.h b/SandboxShaderPack.h
+index cf44decbb844e9e39c98344146155124ecec1a92..50c4595457728b8136b4b0d6d386cb10e1ca7872 100644
+--- a/SandboxShaderPack.h
++++ b/SandboxShaderPack.h
+@@ -274,17 +274,17 @@ public:
+                         hdr.metallibBytes == ent.metallibBytes;
+         if (!ok) {
+             close(fd);
+-            return false;
++            return drop(k, ent.offset);
+         }
+         const size_t payloadLen = (size_t)hdr.warningBytes + (size_t)hdr.metallibBytes;
+         std::vector<uint8_t> payload(payloadLen);
+         const bool readOk = preadAll(fd, payload.data(), payloadLen, ent.offset + sizeof hdr);
+         close(fd);
+-        if (!readOk) return false;
++        if (!readOk) return drop(k, ent.offset);
+ 
+         uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+         CC_SHA256(payload.data(), (CC_LONG)payloadLen, digest);
+-        if (memcmp(digest, hdr.digest, sizeof digest) != 0) return false;
++        if (memcmp(digest, hdr.digest, sizeof digest) != 0) return drop(k, ent.offset);
+ 
+         if (hdr.warningBytes > 0) {
+             warningsOut.assign(reinterpret_cast<const char *>(payload.data()), hdr.warningBytes);
+@@ -388,6 +388,14 @@ public:
+     const std::string &directory() const { return dir_; }
+ 
+ private:
++    // A record that does not check out leaves the index, so that the next write() appends a good one (which then wins on every load).
++    bool drop(const std::array<uint8_t, 32> &k, uint64_t offset) {
++        std::lock_guard<std::mutex> g(mu_);
++        auto it = index_.find(k);
++        if (it != index_.end() && it->second.offset == offset) index_.erase(it);
++        return false;
++    }
++
+     static bool preadAll(int fd, void *buf, size_t len, uint64_t off) {
+         uint8_t *p = static_cast<uint8_t *>(buf);
+         size_t done = 0;
+diff --git a/tests/sandbox_shader_pack_test.mm b/tests/sandbox_shader_pack_test.mm
+index ef90cc1843cf9d6607c7cd179d1356be1f902c09..d81b1bbf2258fbc6bf3648bae1c808a4ffd29a50 100644
+--- a/tests/sandbox_shader_pack_test.mm
++++ b/tests/sandbox_shader_pack_test.mm
+@@ -170,6 +170,18 @@ int main(void) {
+         std::string gotWarn;
+         assert(!store.read(key0, got, gotWarn));  // corrupted -> MUST reject
+         assert(store.read(key1, got, gotWarn));   // intact -> MUST pass
++
++        // The next compile replaces the bad record, for this process and for the ones that open the pack later, with and without the list.
++        const std::vector<uint8_t> again(700, 0x5a);
++        assert(store.write(key0, again.data(), again.size(), nullptr, 0));
++        assert(store.read(key0, got, gotWarn) && got == again);
++        for (int pass = 0; pass < 2; ++pass) {
++            sandboxpack::ShaderPackStore later(dirStr);
++            assert(later.openAndLoad());
++            assert(later.read(key0, got, gotWarn) && got == again);
++            assert(later.read(key1, got, gotWarn));
++            unlink((dirStr + "/libraries.list").c_str());
++        }
+     }
+ 
+     // 5. Size cap enforcement

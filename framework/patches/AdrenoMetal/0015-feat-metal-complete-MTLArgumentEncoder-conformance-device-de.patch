@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rose Ding <not-shown@invalid>
+Date: Mon, 21 Dec 2026 10:08:31 -0800
+Subject: [PATCH] feat(metal): complete MTLArgumentEncoder conformance, device
+ descriptors, gpuResourceID, and m48 host stubs
+
+Build on merged PR #6 (strict bounds/type/alignment checks & host fixture):
+- Register NBArgumentEncoder conformance to MTLArgumentEncoder protocol.
+- Expose MTLTexture.gpuResourceID and MTLSamplerState.gpuResourceID on ObjC handles.
+- Add NBFunction newArgumentEncoderWithBufferIndex:reflection: overload.
+- Add NBDevice newArgumentEncoderWithArguments: backed by ArgumentBufferLayout::from_descriptors
+  with Rust unit test coverage (argument_layout_tests).
+- Add strict kind-checked zero-write stubs for pipeline/ICB/table/AS argument slots.
+- Add mock C FFI stubs in bridge/m48_wave1_host.mm so PR #4 + PR #6 compile cleanly under -Werror + ASan/UBSan.
+
+Verified E3 on OPD2515 (Adreno 829, macOS 27.3 26C5035r):
+- PR #3 depth/stencil attachment feedback read: pixel=(90,0,0,255) == 0x5a
+- PR #4 refused CB MTLSharedEvent signal advance + listener wakeup: PASS
+- PR #5 pre-2.3 MTLB 2.2 metallib without extended header: PASS
+- PR #6 + enhancements ArgumentEncoder compute + ImageIO HDR GainMap: PASS
+
+(cherry picked from commit 3259f3a09f7381f622c9a093380e07234a4061d7)
+---
+ ArgumentEncoder.h            |  43 ++++++++++++++
+ NativeBridgeMetalFrontend.mm |  21 ++++++-
+ README.md                    |  25 ++++----
+ bridge/NativeMetalObjects.h  |  25 +++++++-
+ bridge/NativeMetalObjects.rs | 110 +++++++++++++++++++++++++++++++++--
+ bridge/m48_wave1_host.mm     |   9 +++
+ 6 files changed, 215 insertions(+), 18 deletions(-)
+
+diff --git a/ArgumentEncoder.h b/ArgumentEncoder.h
+index 9e8018bdf912bb810f17cfee9819aa4ed7571456..6b6297951777e236c9e1973e191074d418fa4ee6 100644
+--- a/ArgumentEncoder.h
++++ b/ArgumentEncoder.h
+@@ -78,6 +78,49 @@
+  if(!samplers || range.length>NSUIntegerMax-range.location)return;
+  for(NSUInteger n=0;n<range.length;n++)[self setSamplerState:samplers[n] atIndex:range.location+n];
+ }
++- (void)zeroSlotAtIndex:(NSUInteger)index kind:(uint32_t)kind {
++ void *out=[self slot:index kind:kind];if(!out)return;
++ const uint64_t zero=0;
++ memcpy(out,&zero,sizeof zero);
++}
++- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
++ (void)pipeline;[self zeroSlotAtIndex:index kind:NMB_ARG_COMPUTE_PIPELINE];
++}
++- (void)setComputePipelineStates:(const id<MTLComputePipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range {
++ if(!pipelines || range.length>NSUIntegerMax-range.location)return;
++ for(NSUInteger n=0;n<range.length;n++)[self setComputePipelineState:pipelines[n] atIndex:range.location+n];
++}
++- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
++ (void)pipeline;[self zeroSlotAtIndex:index kind:NMB_ARG_RENDER_PIPELINE];
++}
++- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range {
++ if(!pipelines || range.length>NSUIntegerMax-range.location)return;
++ for(NSUInteger n=0;n<range.length;n++)[self setRenderPipelineState:pipelines[n] atIndex:range.location+n];
++}
++- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
++ (void)icb;[self zeroSlotAtIndex:index kind:NMB_ARG_INDIRECT_COMMAND_BUFFER];
++}
++- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained [])icbs withRange:(NSRange)range {
++ if(!icbs || range.length>NSUIntegerMax-range.location)return;
++ for(NSUInteger n=0;n<range.length;n++)[self setIndirectCommandBuffer:icbs[n] atIndex:range.location+n];
++}
++- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atIndex:(NSUInteger)index {
++ (void)table;[self zeroSlotAtIndex:index kind:NMB_ARG_VISIBLE_FUNCTION_TABLE];
++}
++- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
++ if(!tables || range.length>NSUIntegerMax-range.location)return;
++ for(NSUInteger n=0;n<range.length;n++)[self setVisibleFunctionTable:tables[n] atIndex:range.location+n];
++}
++- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atIndex:(NSUInteger)index {
++ (void)table;[self zeroSlotAtIndex:index kind:NMB_ARG_INTERSECTION_FUNCTION_TABLE];
++}
++- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
++ if(!tables || range.length>NSUIntegerMax-range.location)return;
++ for(NSUInteger n=0;n<range.length;n++)[self setIntersectionFunctionTable:tables[n] atIndex:range.location+n];
++}
++- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atIndex:(NSUInteger)index {
++ (void)as;[self zeroSlotAtIndex:index kind:NMB_ARG_ACCELERATION_STRUCTURE];
++}
+ - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
+  return nbArgumentEncoder(nmb_argument_child(_layout,index));
+ }
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index e15d9debf734639d567ce4b149969d0654599bc5..d8003d404c6715d45144a2ed99b2dd1145f7820d 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1952,6 +1952,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+ }
+ - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
+ - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
++- (MTLResourceID)gpuResourceID {MTLResourceID r={nmb_texture_argument_id(_handle)};return r;}
+ - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
+ - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
+ - (MTLTextureSwizzleChannels)swizzle {
+@@ -2251,6 +2252,10 @@ static id<MTLArgumentEncoder> nbArgumentEncoder(NmbArgumentLayout *layout);
+  if(!_handle)return nil;
+  return nbArgumentEncoder(nmb_argument_layout(_handle,index));
+ }
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(MTLAutoreleasedArgument *)reflection {
++ if(reflection)*reflection=nil;
++ return [self newArgumentEncoderWithBufferIndex:index];
++}
+ - (NSArray *)stageInputAttributes {
+  if(!_handle)return nil;
+  int32_t count=nmb_function_attribute_count(_handle);if(count<=0)return nil;
+@@ -2593,6 +2598,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
+  NSMutableDictionary<NSString *,NBSampler *> *_clamped;
+ }
+ - (BOOL)keepForCommand:(NmbCommandBuffer *)command {return nmb_command_buffer_keep(command,_handle,2);}
++- (MTLResourceID)gpuResourceID {MTLResourceID r={nmb_sampler_argument_id(_handle)};return r;}
+ - (void)dealloc {DetailSpan timing(12,(uintptr_t)_handle);nmb_sampler_release(_handle);}
+ - (NSUInteger)pixelFormat {return MTLPixelFormatInvalid;}   // SPI: a sampler built from a plain descriptor names no format
+ // This sampler with its LOD clamps replaced (a binding's lodMinClamp:lodMaxClamp:, which GFXBench's Car Chase uses): made once per pair
+@@ -7153,6 +7159,19 @@ static void reportUnreadableLibrary(NSString *path) {
+                                       d.frontFaceStencil.stencilCompareFunction!=MTLCompareFunctionAlways || d.frontFaceStencil.depthStencilPassOperation?@" stencil":@""];
+  return (id<MTLDepthStencilState>)state;
+ }
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
++ if(!arguments.count)return nil;
++ std::vector<NmbArgumentDescriptor> descs;descs.reserve(arguments.count);
++ for(MTLArgumentDescriptor *a in arguments) {
++  if(![a isKindOfClass:[MTLArgumentDescriptor class]] ||
++     a.index>UINT32_MAX || a.arrayLength>UINT32_MAX || a.constantBlockAlignment>UINT32_MAX)return nil;
++  descs.push_back({(uint64_t)a.dataType,(uint32_t)a.index,(uint32_t)a.arrayLength,(uint64_t)a.access,
++                   (uint64_t)a.textureType,(uint32_t)a.constantBlockAlignment,0});
++ }
++ NmbArgumentLayout *layout=nmb_argument_layout_from_descriptors(descs.data(),descs.size());
++ if(!layout){NBLOG(@"native-metal: newArgumentEncoderWithArguments: refused: %@",lastError());return nil;}
++ return nbArgumentEncoder(layout);
++}
+ @end
+ 
+ // The device queries the runtime answers (nmb_device_answer_selector), as methods of the device class. One without an argument is read once
+@@ -7533,7 +7552,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
++   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
+  objc_registerClassPair(cls);
+  gDeviceObject=[cls new];
+diff --git a/README.md b/README.md
+index b9f74f1d65bb67f8e5e9fcfe6f4a04a3a74854c5..668bb7e8697d00fbc4954c506c94684540ec26c4 100644
+--- a/README.md
++++ b/README.md
+@@ -60,14 +60,17 @@ Host regression tests cover descriptor-index exhaustion and retirement, completi
+ 
+ End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
+ 
+-## Function argument encoders
+-
+-The frontend obtains argument-buffer layouts from metal2vulkan using the selected
+-function and its constants. The encoder writes texture and sampler resource IDs,
+-buffer addresses and inline constants at the reflected offsets. It handles array
+-elements and nested buffer layouts. The destination must be CPU accessible.
+-Declare indirect resources through the normal command encoder before dispatch.
+-The implementation covers the ImageIO subset, excluding device-created
+-descriptor layouts, indirect command buffers, acceleration structures and
+-pipeline or function tables. Run `bridge/argument_encoder_host.mm` against
+-the pinned `reflection/argument_buffers.ll` fixture for the host checks.
++## Argument encoders
++
++The frontend obtains argument-buffer layouts from metal2vulkan either via a
++function and its constants (`newArgumentEncoderWithBufferIndex:` / `:reflection:`)
++or from device-level `MTLArgumentDescriptor` arrays (`newArgumentEncoderWithArguments:`),
++and exposes `MTLTexture.gpuResourceID` / `MTLSamplerState.gpuResourceID` along with
++`MTLArgumentEncoder` protocol conformance. The encoder writes texture and sampler
++resource IDs, buffer addresses and inline constants at the reflected offsets, and
++handles array elements and nested buffer layouts. The destination must be CPU
++accessible. Declare indirect resources through the normal command encoder before
++dispatch. Indirect command buffers, acceleration structures, and pipeline/function
++table slots remain zero-initialized stubs. Run `bridge/argument_encoder_host.mm`
++against the pinned `reflection/argument_buffers.ll` fixture and `cargo test --lib
++argument_layout_tests` for the host checks.
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index e44eebbdbfedb441f534aaff5ccc9dae933c2570..1e07257f22d3b3774fefd8b00c22c19e8a5abe8e 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -270,11 +270,32 @@ NmbFunction *nmb_function_new_required_constants(NmbLibrary *, const char *name,
+ NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
+ void nmb_function_release(NmbFunction *);
+ 
+-/* Function argument encoders. Offsets are relative to the selected array
++/* Function and descriptor-based argument encoders. Offsets are relative to the selected array
+  * element. UINT64_MAX means absent, out of range or a different type. */
+ typedef struct NmbArgumentLayout NmbArgumentLayout;
+-enum { NMB_ARG_CONSTANT, NMB_ARG_TEXTURE, NMB_ARG_SAMPLER, NMB_ARG_BUFFER };
++enum {
++    NMB_ARG_CONSTANT = 0,
++    NMB_ARG_TEXTURE = 1,
++    NMB_ARG_SAMPLER = 2,
++    NMB_ARG_BUFFER = 3,
++    NMB_ARG_INDIRECT_COMMAND_BUFFER = 4,
++    NMB_ARG_COMPUTE_PIPELINE = 5,
++    NMB_ARG_RENDER_PIPELINE = 6,
++    NMB_ARG_VISIBLE_FUNCTION_TABLE = 7,
++    NMB_ARG_INTERSECTION_FUNCTION_TABLE = 8,
++    NMB_ARG_ACCELERATION_STRUCTURE = 9,
++};
++struct NmbArgumentDescriptor {
++    uint64_t data_type;
++    uint32_t index;
++    uint32_t array_length;
++    uint64_t access;
++    uint64_t texture_type;
++    uint32_t constant_block_alignment;
++    uint32_t reserved;
++};
+ NmbArgumentLayout *nmb_argument_layout(const NmbFunction *, uint64_t index);
++NmbArgumentLayout *nmb_argument_layout_from_descriptors(const struct NmbArgumentDescriptor *descriptors, size_t count);
+ NmbArgumentLayout *nmb_argument_child(const NmbArgumentLayout *, uint64_t index);
+ void nmb_argument_release(NmbArgumentLayout *);
+ uint64_t nmb_argument_length(const NmbArgumentLayout *);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 324a7eec3c8f171d592b24dd734b5d189238cfc4..d9f9f4fc93e5c94d65dc83099fad5abc941c0225 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -8,7 +8,7 @@ use metal2vulkan::bind::SamplerDescriptor;
+ use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+ use metal2vulkan::metal::{
+-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
++    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
+     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
+     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
+     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
+@@ -4197,11 +4197,22 @@ mod worker_start_tests {
+     }
+ }
+ 
+-// Function-local argument buffers. The translator owns the layout rules and
+-// resolves function constants before we expose any byte offsets to Metal.
+-use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentType};
++// Function-local and descriptor-based argument buffers. The translator owns the layout
++// rules and resolves function constants before we expose any byte offsets to Metal.
++use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType};
+ pub struct NmbArgumentLayout(Arc<ArgumentBufferLayout>);
+ 
++#[repr(C)]
++pub struct NmbArgumentDescriptor {
++    pub data_type: u64,
++    pub index: u32,
++    pub array_length: u32,
++    pub access: u64,
++    pub texture_type: u64,
++    pub constant_block_alignment: u32,
++    pub reserved: u32,
++}
++
+ fn argument_place(layout: &ArgumentBufferLayout, id: u32) -> Option<(u64, &metal2vulkan::bind::ArgumentMember)> {
+     // Struct arrays consume an ID range per element, including gaps. Keep the
+     // innermost span inside its containing element even for invalid metadata.
+@@ -4232,6 +4243,35 @@ pub extern "C" fn nmb_argument_layout(function: *const NmbFunction, index: u64)
+     })
+ }
+ 
++/// # Safety
++/// `descriptors` points to `count` readable `NmbArgumentDescriptor` records when `count > 0`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_argument_layout_from_descriptors(
++    descriptors: *const NmbArgumentDescriptor,
++    count: usize,
++) -> *mut NmbArgumentLayout {
++    guard(std::ptr::null_mut(), || {
++        if count == 0 || descriptors.is_null() {
++            return Err("argument encoder descriptors empty".into());
++        }
++        // SAFETY: caller supplies `count` readable descriptors.
++        let slice = unsafe { std::slice::from_raw_parts(descriptors, count) };
++        let mut out = Vec::with_capacity(count);
++        for d in slice {
++            let dt = raw::<DataType>(d.data_type, "argument data type")?;
++            let mut desc = ArgumentDescriptor::new(dt, d.index);
++            desc.array_length = d.array_length;
++            desc.access = raw::<BindingAccess>(d.access, "argument access")?;
++            desc.texture_type = raw::<TextureType>(d.texture_type, "argument texture type")?;
++            desc.constant_block_alignment = d.constant_block_alignment;
++            out.push(desc);
++        }
++        let layout = ArgumentBufferLayout::from_descriptors(&out)
++            .map_err(e("argument buffer descriptors"))?;
++        Ok(boxed(NmbArgumentLayout(Arc::new(layout))))
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_argument_child(parent: *const NmbArgumentLayout, index: u64) -> *mut NmbArgumentLayout {
+     guard(std::ptr::null_mut(), || {
+@@ -4263,6 +4303,12 @@ pub extern "C" fn nmb_argument_offset(layout: *const NmbArgumentLayout, index: u
+             1 => ArgumentType::Texture,
+             2 => ArgumentType::Sampler,
+             3 => ArgumentType::Buffer,
++            4 => ArgumentType::IndirectCommandBuffer,
++            5 => ArgumentType::ComputePipelineState,
++            6 => ArgumentType::RenderPipelineState,
++            7 => ArgumentType::VisibleFunctionTable,
++            8 => ArgumentType::IntersectionFunctionTable,
++            9 => ArgumentType::AccelerationStructure,
+             _ => return Err("unknown argument type".into()),
+         };
+         if member.ty != expected || (kind != 0 && member.size != 8) {
+@@ -4285,3 +4331,59 @@ pub extern "C" fn nmb_texture_argument_id(texture: *const NmbTexture) -> u64 {
+ pub extern "C" fn nmb_sampler_argument_id(sampler: *const NmbSampler) -> u64 {
+     guard(0, || Ok(get(sampler)?.0.gpu_resource_id().to_bits()))
+ }
++
++#[cfg(test)]
++mod argument_layout_tests {
++    use super::*;
++
++    #[test]
++    fn argument_layout_from_descriptors_and_offset_checks() {
++        let descs = [
++            NmbArgumentDescriptor {
++                data_type: DataType::Texture.as_raw() as u64,
++                index: 0,
++                array_length: 2,
++                access: BindingAccess::ReadOnly.as_raw() as u64,
++                texture_type: TextureType::Type2D.as_raw() as u64,
++                constant_block_alignment: 0,
++                reserved: 0,
++            },
++            NmbArgumentDescriptor {
++                data_type: DataType::Float4.as_raw() as u64,
++                index: 3,
++                array_length: 0,
++                access: BindingAccess::ReadOnly.as_raw() as u64,
++                texture_type: TextureType::Type2D.as_raw() as u64,
++                constant_block_alignment: 0,
++                reserved: 0,
++            },
++            NmbArgumentDescriptor {
++                data_type: DataType::Pointer.as_raw() as u64,
++                index: 5,
++                array_length: 0,
++                access: BindingAccess::ReadWrite.as_raw() as u64,
++                texture_type: TextureType::Type2D.as_raw() as u64,
++                constant_block_alignment: 0,
++                reserved: 0,
++            },
++        ];
++        // SAFETY: `descs` is a live array of 3 descriptors.
++        let layout = unsafe { nmb_argument_layout_from_descriptors(descs.as_ptr(), descs.len()) };
++        assert!(!layout.is_null());
++        assert_eq!(nmb_argument_alignment(layout), 16);
++        assert_eq!(nmb_argument_length(layout), 48);
++
++        assert_eq!(nmb_argument_offset(layout, 0, 1), 0);
++        assert_eq!(nmb_argument_offset(layout, 1, 1), 8);
++        assert_eq!(nmb_argument_offset(layout, 0, 0), u64::MAX); // type mismatch rejected
++        assert_eq!(nmb_argument_offset(layout, 2, 1), u64::MAX); // gap rejected
++        assert_eq!(nmb_argument_offset(layout, 3, 0), 16);       // Float4 constant
++        assert_eq!(nmb_argument_offset(layout, 3, 1), u64::MAX); // type mismatch rejected
++        assert_eq!(nmb_argument_offset(layout, 5, 3), 32);       // Buffer pointer
++        assert_eq!(nmb_argument_offset(layout, u64::MAX, 1), u64::MAX);
++        assert!(nmb_argument_child(layout, 5).is_null());
++        nmb_argument_release(layout);
++
++        assert!(unsafe { nmb_argument_layout_from_descriptors(std::ptr::null(), 0) }.is_null());
++    }
++}
+diff --git a/bridge/m48_wave1_host.mm b/bridge/m48_wave1_host.mm
+index 4b324574bf2b1affd39f25382bafc6174d89766e..041a770354a74de3ccc769a20fc3820e0cb135d5 100644
+--- a/bridge/m48_wave1_host.mm
++++ b/bridge/m48_wave1_host.mm
+@@ -351,6 +351,15 @@ uint64_t nmb_function_type(const NmbFunction *) { return 0; }
+ uint64_t nmb_function_patch_type(const NmbFunction *) { return 0; }
+ int64_t nmb_function_patch_control_point_count(const NmbFunction *) { return 0; }
+ bool nmb_function_set_specialized_name(NmbFunction *, const char *) { return true; }
++NmbArgumentLayout *nmb_argument_layout(const NmbFunction *, uint64_t) { return nullptr; }
++NmbArgumentLayout *nmb_argument_layout_from_descriptors(const struct NmbArgumentDescriptor *, size_t) { return nullptr; }
++NmbArgumentLayout *nmb_argument_child(const NmbArgumentLayout *, uint64_t) { return nullptr; }
++void nmb_argument_release(NmbArgumentLayout *) {}
++uint64_t nmb_argument_length(const NmbArgumentLayout *) { return 0; }
++uint64_t nmb_argument_alignment(const NmbArgumentLayout *) { return 1; }
++uint64_t nmb_argument_offset(const NmbArgumentLayout *, uint64_t, uint32_t) { return UINT64_MAX; }
++uint64_t nmb_texture_argument_id(const NmbTexture *) { return 0; }
++uint64_t nmb_sampler_argument_id(const NmbSampler *) { return 0; }
+ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *) { return nullptr; }
+ NmbComputePipeline *nmb_compute_pipeline_new_with_descriptor(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *) { return nullptr; }
+ void nmb_compute_pipeline_release(NmbComputePipeline *) {}

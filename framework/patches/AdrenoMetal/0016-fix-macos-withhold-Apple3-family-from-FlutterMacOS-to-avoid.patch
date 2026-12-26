@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kogekiplay <not-shown@invalid>
+Date: Tue, 22 Dec 2026 13:46:47 +0800
+Subject: [PATCH] fix(macos): withhold Apple3 family from FlutterMacOS to avoid
+ unsupported XR10
+
+Flutter uses supportsFamily:Apple3 to select a wide-gamut IOSurface.
+Classify its macOS framework executable on return-address cache misses
+so the engine can choose BGRA8 before allocation. Leave the shared
+device capabilities and other callers unchanged.
+
+Exercise the same path and family checks in a GPU-free host test.
+
+(cherry picked from commit f4132b7151a6afe4f1fdc6853e34e591f99926ba)
+---
+ MetalFamilyPolicy.h               | 39 +++++++++++++++++++++
+ NativeBridgeMetalFrontend.mm      | 14 +++-----
+ tools/test-flutter-view-format.mm | 57 +++++++++++++++++++++++++++++++
+ 3 files changed, 100 insertions(+), 10 deletions(-)
+ create mode 100644 MetalFamilyPolicy.h
+ create mode 100644 tools/test-flutter-view-format.mm
+
+diff --git a/MetalFamilyPolicy.h b/MetalFamilyPolicy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..19829f4dfe11e137cf616a4334f676c5438b5ee0
+--- /dev/null
++++ b/MetalFamilyPolicy.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#if defined(__APPLE__) && !defined(TARGET_OS_OSX)
++#include <TargetConditionals.h>
++#endif
++#include <stdint.h>
++#include <string.h>
++
++namespace metalfamily {
++static inline bool apple3OrLater(uintptr_t family) {
++    return family >= 1003 && family < 2000;
++}
++
++// The low two bits of a cached return address hold this image's policy.
++// 1 delegates to the device, 2 withholds Apple3+, 3 allows the MPS override.
++static inline uintptr_t imageTag(const char *path) {
++    if (!path) return 1u;
++    if (strstr(path, "/RenderBox.framework/") || strstr(path, "/WeatherUI.framework/"))
++        return 2u;
++    if (strstr(path, "/MPSCore.framework/")) return 3u;
++#if TARGET_OS_OSX
++    // Flutter uses Apple3 as its wide-gamut probe. Let it select BGRA8 before
++    // allocating an unsupported BGRA10_XR IOSurface. Match only the engine image.
++    constexpr char framework[] = "/FlutterMacOS.framework/";
++    if (const char *image = strstr(path, framework)) {
++        image += sizeof(framework) - 1;
++        constexpr char versions[] = "Versions/";
++        if (!strncmp(image, versions, sizeof(versions) - 1)) {
++            const char *version = image + sizeof(versions) - 1;
++            const char *slash = strchr(version, '/');
++            if (!slash || slash == version || *version == '.') return 1u;
++            image = slash + 1;
++        }
++        if (!strcmp(image, "FlutterMacOS")) return 2u;
++    }
++#endif
++    return 1u;
++}
++} // namespace metalfamily
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index d8003d404c6715d45144a2ed99b2dd1145f7820d..e76c7e13bfae14e434946802cf7d05a229f447a7 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -62,6 +62,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
+ #include "SharedShaderCache.h"
+ #include "SandboxShaderPack.h"
+ #include "QueuePriority.h"
++#include "MetalFamilyPolicy.h"
+ #include "RenderWorkerScheduling.h"
+ #include "NativeBridgeMetalFrontend.h"
+ #include "NativeGpuTrace.h"
+@@ -7207,9 +7208,8 @@ static bool mpsApple7Enabled() {
+  return on;
+ }
+ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
+- if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
+-  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store:
+-  // 1=other, 2=withhold Apple3+ for RenderBox/WeatherUI, 3=grant Apple4..7 for MPSCore).
++ if(metalfamily::apple3OrLater(family)) {
++  // Wait-free 64-slot return-address cache. ARM64 instructions are 4-byte aligned, so the low 2 bits hold the image tag.
+   // Eliminates ~60% WindowServer CPU burn inside dyld4::dladdr() on every MTLPixelFormatGetInfoForDevice call!
+   // Also withhold Apple3 (1003) from WeatherUI.framework: MetalDeviceInfo's supportXR10/supportXR10ForDevice: checks
+   // supportsFamily:MTLGPUFamilyApple3 instead of supportsExtendedXR10Formats, causing CLKUIMetalQuadView (MoonView)
+@@ -7223,13 +7223,7 @@ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
+   uintptr_t tag=cur&3u;
+   if(tag==0u || (cur&~(uintptr_t)3)!=ra) {
+    Dl_info caller={};
+-   tag=1u;
+-   if(dladdr((const void *)ra,&caller) && caller.dli_fname) {
+-    if(strstr(caller.dli_fname,"/RenderBox.framework/") || strstr(caller.dli_fname,"/WeatherUI.framework/"))
+-     tag=2u;
+-    else if(strstr(caller.dli_fname,"/MPSCore.framework/"))
+-     tag=3u;
+-   }
++   tag=metalfamily::imageTag(dladdr((const void *)ra,&caller) ? caller.dli_fname : nullptr);
+    sCallerCache[slot].store(ra|tag,std::memory_order_relaxed);
+   }
+   if(tag==2u)return NO;
+diff --git a/tools/test-flutter-view-format.mm b/tools/test-flutter-view-format.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..90440ce669415074e9a48ee4d1f3da42e29da010
+--- /dev/null
++++ b/tools/test-flutter-view-format.mm
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: MIT
++// macOS host test. Repeat with -UTARGET_OS_OSX -DTARGET_OS_OSX=0 for non-macOS policy.
++// xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined tools/test-flutter-view-format.mm -o /tmp/flutter_view_format_test
++#include "../MetalFamilyPolicy.h"
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++
++#define CHECK(condition) do { \
++    if (!(condition)) { \
++        std::fprintf(stderr, "Check failed on line %d: %s\n", __LINE__, #condition); \
++        std::exit(1); \
++    } \
++} while (0)
++
++int main() {
++    using namespace metalfamily;
++    constexpr auto flutter = "/Applications/FlClash.app/Contents/Frameworks/FlutterMacOS.framework/Versions/A/FlutterMacOS";
++    constexpr auto other = "/Applications/FlClash.app/Contents/MacOS/FlClash";
++    constexpr auto flat = "/FlutterMacOS.framework/FlutterMacOS";
++    constexpr uintptr_t expected = TARGET_OS_OSX ? 2u : 1u;
++
++    const auto tag = imageTag(flutter);
++    std::printf("TARGET_OS_OSX=%d FlutterMacOS.framework Apple3 (1003): %s, tag=%lu\n",
++                TARGET_OS_OSX, apple3OrLater(1003) && tag == 2u ? "withhold" : "allow",
++                static_cast<unsigned long>(tag));
++    CHECK(tag == expected);
++    CHECK(imageTag(other) == 1u);
++    CHECK(imageTag(flat) == expected);
++    CHECK(imageTag("/FlutterMacOS.framework/Versions/B/FlutterMacOS") == expected);
++    CHECK(imageTag("/FlutterMacOS.framework/Versions/Current/FlutterMacOS") == expected);
++    CHECK(imageTag("/Other.app/Contents/Frameworks/FlutterMacOS.framework/Versions/A/FlutterMacOS") == expected);
++
++    for (auto path : {"", "FlutterMacOS.framework/FlutterMacOS",
++                      "/FakeFlutterMacOS.framework/Versions/A/FakeFlutterMacOS",
++                      "/FakeFlutterMacOS.framework/FlutterMacOS",
++                      "/FlutterMacOS.framework.bak/FlutterMacOS",
++                      "/FlutterMacOS.framework/Versions//FlutterMacOS",
++                      "/FlutterMacOS.framework/Versions/../FlutterMacOS",
++                      "/FlutterMacOS.framework/Versions/A/FlutterMacOSHelper",
++                      "/FlutterMacOS.framework/Versions/A/Helpers/FlutterMacOS",
++                      "/FlutterMacOS.framework/FlutterMacOS.dylib",
++                      "/FlutterMacOS.framework/", "/Applications/Photos.app/Contents/MacOS/Photos",
++                      "/System/Library/Frameworks/QuartzCore.framework/QuartzCore", "/usr/libexec/WindowServer"})
++        CHECK(imageTag(path) == 1u);
++    CHECK(imageTag(nullptr) == 1u);
++    CHECK(imageTag("/RenderBox.framework/RenderBox") == 2u);
++    CHECK(imageTag("/WeatherUI.framework/WeatherUI") == 2u);
++    CHECK(imageTag("/MPSCore.framework/MPSCore") == 3u);
++
++    // Queries outside the Apple3+ range must reach the device unchanged.
++    for (auto family : {1001, 1002, 2000, 2001, 2002, 3003})
++        CHECK(!apple3OrLater(family));
++    for (auto family : {1003, 1004, 1007, 1999})
++        CHECK(apple3OrLater(family));
++    std::puts("PASS: framework boundaries, caller isolation, legacy tags and family range");
++}

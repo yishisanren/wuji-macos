@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 15:42:57 +0800
+Subject: [PATCH] The scanout waits a second from the end of a kernel that it
+ could not make
+
+It counted from the beginning. When the attempt itself took longer than a second,
+every frame made another one and waited for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ GpuScanoutPresenter.h | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/GpuScanoutPresenter.h b/GpuScanoutPresenter.h
+index 50aecb6685983bdd471df993961ab9a9fad828f9..8c8372a72d75d12a38fc3c94d57d9a06797a2fad 100644
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -175,9 +175,7 @@ public:
+     // the display driver's own path until then, a BGRA frame to the blit, a scaled one to the display driver as well.
+     bool pipeline(__strong id<MTLComputePipelineState> &state, uint64_t &again, NSString *name) {
+         if (state) return true;
+-        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-        if (now < again) return false;
+-        again = now + 1000000000ull;
++        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < again) return false;
+         if (!nmb_scanout_convert_air || !native_bridge_metal_library_with_air) return false;
+         size_t length = 0;
+         const void *air = nmb_scanout_convert_air(&length);
+@@ -186,6 +184,7 @@ public:
+         NSError *error = nil;
+         state = function ? [device_ newComputePipelineStateWithFunction:function error:&error] : nil;
+         if (state && state.maxTotalThreadsPerThreadgroup < 128) state = nil;
++        if (!state) again = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ull;   // from the end of it: a failure can itself take longer than that
+         return state != nil;
+     }
+     // The 8-bit code of every 16-bit half pattern, as 32-bit words (65536 of them, 256 KiB).

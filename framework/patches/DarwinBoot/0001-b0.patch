@@ -1,0 +1,682 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0d76d149402588331b4de3ccbcc73adc4ba63608..28c290ab7488c95c8a2fedbf272ed97b919623b3 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -6,6 +6,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Guid/HobList.h>
+@@ -57,6 +58,14 @@ typedef struct {
+ } LAYOUT;
+ 
+ STATIC EFI_HANDLE  mImage;
++// Why nothing is started, for the screen: a word to tell the reasons apart, then a text that may show the two values.
++STATIC CONST CHAR8  *mStop;
++STATIC UINT64       mFound;
++STATIC UINT64       mLimit;
++#define REFUSE(Error, Reason, Found, Limit)  do { Status = (Error); mStop = (Reason); mFound = (Found); mLimit = (Limit); goto Fail; } while (FALSE)
++#define STOP_MEMMAP  "MEMMAP: the firmware does not give its memory map"
++#define STOP_LIMIT   "LIMIT: the window would have 0x%lx bytes, and 0x10000000..0x%lx in steps of 2 MiB are allowed"
++#define STOP_TAKEN   "TAKEN: the firmware uses memory of the first 0x%lx bytes of the window at 0x%lx"
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+@@ -489,55 +498,6 @@ RunEnd (EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride, UINT64 Start, UINT
+   return End;
+ }
+ 
+-// Large diagnostic text straight into the GOP framebuffer: the UEFI text console font is too small to
+-// photograph. 5x12 glyphs from DiagFont.h scaled 4x, white on a black box; wraps at the right edge.
+-#include "DiagFont.h"
+-STATIC CONST UINT64 mDiagFont[] = GLYPH_FONT;
+-
+-STATIC
+-VOID
+-DiagDraw (CONST CHAR16 *Text, UINTN Row)
+-{
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+-  UINT64                       Video[6];
+-  UINTN                        Scale = 4, X = 0, Y, Index, Gx, Gy, Dx, Dy, Cell, Line;
+-  UINT32                       *Fb;
+-  UINT64                       Glyph, Data;
+-  CHAR16                       Ch;
+-
+-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) ||
+-      EFI_ERROR (DarwinBootVideoFromGop (Gop, Video))) { return; }
+-  Cell = 6 * Scale;
+-  Line = 14 * Scale;
+-  Y = Video[4] / 4 + Row * Line;
+-  Fb = (UINT32 *)(UINTN)Video[0];
+-  for (Index = 0; Text[Index] != 0; Index++) {
+-    Ch = Text[Index];
+-    if ((Ch < 32) || (Ch > 126)) { continue; }
+-    if (X + Cell > Video[3]) { X = 0; Y += Line; }
+-    if (Y + Line > Video[4]) { return; }
+-    Glyph = mDiagFont[Ch - 32];
+-    for (Gy = 0; Gy < 14 * Scale; Gy++) {
+-      for (Gx = 0; Gx < Cell; Gx++) {
+-        Fb[(Y + Gy) * (Video[2] / 4) + X + Gx] = 0xFF000000;
+-      }
+-    }
+-    for (Gy = 0; Gy < 12; Gy++) {
+-      Data = (Gy < 6) ? ((Glyph >> 32) >> (Gy * 5)) : ((Glyph & 0xFFFFFFFFULL) >> ((Gy - 6) * 5));
+-      for (Gx = 0; Gx < 5; Gx++) {
+-        if ((Data >> Gx) & 1) {
+-          for (Dy = 0; Dy < Scale; Dy++) {
+-            for (Dx = 0; Dx < Scale; Dx++) {
+-              Fb[(Y + Gy * Scale + Dy) * (Video[2] / 4) + X + Gx * Scale + Dx] = 0xFFFFFFFF;
+-            }
+-          }
+-        }
+-      }
+-    }
+-    X += Cell;
+-  }
+-}
+-
+ STATIC
+ EFI_STATUS
+ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
+@@ -552,44 +512,28 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+   UINTN                 Offset;
+   UINT64                End;
+   UINT64                Candidate;
+-  UINT64                BestStart;
+-  UINT64                BestBytes;
+-  UINT64                RunBytes;
+ 
+   *Address = 0;
+   Map = NULL;
+   Capacity = 0;
+-  BestStart = 0;
+-  BestBytes = 0;
++  mStop = STOP_MEMMAP;
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
++  mStop = "ROOM: the largest free run of memory has 0x%lx bytes, and the window needs 0x%lx";
++  mFound = 0;
++  mLimit = WindowSize;
+   Status = EFI_OUT_OF_RESOURCES;
+   for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+     Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
+     if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
+     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+-    RunBytes = End - Descriptor->PhysicalStart;
+-    if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
++    mFound = MAX (mFound, End - Descriptor->PhysicalStart);
+     Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+   }
+-  if (EFI_ERROR (Status)) {
+-    CHAR16 Line[96];
+-    UINTN  Row = 1;
+-    UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx BIG RUN %lx @ %lx", WindowSize, BestBytes, BestStart);
+-    DiagDraw (Line, 0);
+-    for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+-      Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
+-      if ((Descriptor->Type == EfiConventionalMemory) && (Descriptor->NumberOfPages >= 0x400) && (Row < 8)) {
+-        UnicodeSPrint (Line, sizeof (Line), L"FREE %lx + %lx", Descriptor->PhysicalStart, EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+-        DiagDraw (Line, Row++);
+-      }
+-    }
+-
+-  }
+   FreePool (Map);
+   return Status;
+ }
+@@ -611,13 +555,16 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
+   UINT64                Usable;
+   UINT64                SkipUsable;
+   UINT64                SkipAddress;
+-  CHAR16                Line[96];
+ 
+   *Address = 0;
+   Map = NULL;
+   Capacity = 0;
++  mStop = STOP_MEMMAP;
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
++  mStop = "ROOM: no free run of 0x%lx bytes to start a window of 0x%lx";
++  mFound = HeadSize;
++  mLimit = WindowSize;
+   SkipUsable = MAX_UINT64;
+   SkipAddress = 0;
+   for (;;) {
+@@ -629,10 +576,6 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (HeadSize), &Candidate);
+     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+   }
+-  if (EFI_ERROR (Status)) {
+-    UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx HEAD %lx", WindowSize, HeadSize);
+-    DiagDraw (Line, 0);
+-  }
+   FreePool (Map);
+   return Status;
+ }
+@@ -927,6 +870,15 @@ LocateInputs (
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
+ 
++// Once ExitBootServices was tried there is nobody to return to, no screen and no timer: back to what is installed, at once.
++STATIC
++VOID
++ColdReset (VOID)
++{
++  gRT->ResetSystem (EfiResetCold, EFI_LOAD_ERROR, 0, NULL);
++  CpuDeadLoop ();
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -986,6 +938,8 @@ Boot (
+   UINTN                           ExcludedCount;
+   UINT8                           *Excluded;
+   UINT64                          HeadSize;
++  UINT64                          Trial;
++  UINT64                          Tables;
+   UINT64                          Allocated;
+   UINT64                          Cursor;
+   UINTN                           InputsOffset;
+@@ -1006,16 +960,19 @@ Boot (
+   UINTN                           UnusedPilCount;
+ 
+   (VOID)This;
++  mStop = "REQUEST: no loader takes this entry, or not at this exception level";
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+       (DarwinCurrentEl () != 4)) {
+     Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\n");
+     return EFI_UNSUPPORTED;
+   }
++  mStop = "RAMDISK: the RAM disk is damaged or too large";
+   if (!RamdiskLayout (Request->Ramdisk, Request->RamdiskSize, &RamdiskExpandedSize, &RamdiskPacked)) {
+     Print (L"DARWINBOOT: ramdisk layout rejected, %lu bytes\n", (UINT64)Request->RamdiskSize);
+     return EFI_BAD_BUFFER_SIZE;
+   }
++  mStop = "ARGUMENTS: the kernel arguments are too long or not ASCII";
+   ZeroMem (CommandLine, sizeof (CommandLine));
+   if (Request->BootArgs != NULL) {
+     for (Index = 0; Request->BootArgs[Index] != 0; Index++) {
+@@ -1042,6 +999,7 @@ Boot (
+   Excluded = NULL;
+   ExcludedCount = 0;
+   Capacity = 0;
++  mStop = "KERNEL: the kernel file is missing or damaged";
+   Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = Fs->OpenVolume (Fs, &Root);
+@@ -1050,6 +1008,7 @@ Boot (
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  mStop = "TREE: the kernel's .adt is missing, damaged or for another RAM disk";
+   Length = StrSize (Request->KernelPath);
+   TreePath = AllocatePool (Length + 11 * sizeof (CHAR16));
+   if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
+@@ -1070,10 +1029,14 @@ Boot (
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) {
++    if ((WindowSize != 0) && !DarwinWindowSizeValid (WindowSize)) { REFUSE (EFI_COMPROMISED_DATA, STOP_LIMIT, WindowSize, DARWIN_WINDOW_MAX); }
++    Status = EFI_COMPROMISED_DATA;
++    goto Fail;
++  }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+-  if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
++  if (Kernel.Base > MAX_UINT64 - WindowSize) { REFUSE (EFI_LOAD_ERROR, STOP_LIMIT, WindowSize, MAX_UINT64 - Kernel.Base); }
+   if (Request->Ramdisk != NULL) {
+     if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
+         (U64 ((UINT8 *)Tree + RamdiskOffset + 8) != 0)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+@@ -1081,6 +1044,7 @@ Boot (
+     Status = EFI_UNSUPPORTED;
+     goto Fail;
+   }
++  mStop = "TRUSTCACHE: the kernel's .trustcache is missing, damaged or not in its .adt";
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".trustcache");
+   Status = ReadFile (Root, TreePath, SIZE_16MB, &TrustCaches, &TrustCacheSize);
+@@ -1099,6 +1063,7 @@ Boot (
+   // The GPU addon (kernel.macho.gpuaddon, scripts/make-gpu-addon.py): files the kernel writes into the Data volume before its addon
+   // mounts. Only its header is checked here; the kernel validates every entry.
+   //
++  mStop = "ADDON: the kernel's .gpuaddon is missing, damaged or not in its .adt";
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".gpuaddon");
+   Status = ReadFile (Root, TreePath, SIZE_64MB, &Addon, &AddonSize);
+@@ -1115,6 +1080,7 @@ Boot (
+   }
+   // Root hash tables live outside the kernel's coalesced constant segments.
+   // The kernel authenticates each envelope against its compiled owner anchor.
++  mStop = "POLICIES: the kernel's .vroot is missing, damaged or not in its .adt";
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".vroot");
+   Status = ReadFile (Root, TreePath, SIZE_128MB, &Policies, &PolicySize);
+@@ -1132,64 +1098,48 @@ Boot (
+     Status = EFI_COMPROMISED_DATA;
+     goto Fail;
+   }
++  mStop = "VIDEO: the screen has a format the kernel does not take";
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
++  Trial = DarwinBootArgDisabled (CommandLine, "window-trial-24g=1") ? DARWIN_WINDOW_TRIAL : 0;
++  if ((ExcludedOffset != MAX_UINTN) && !DarwinBootArgDisabled (CommandLine, "window-auto=0")) {
++    UINT64  ConfigWindowSize;
++    UINT64  HighMin;
++    UINT64  HighMax;
++    UINT64  HighUsable;
++
++    mStop = STOP_MEMMAP;
++    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
++    if (EFI_ERROR (Status)) { goto Fail; }
++    ConfigWindowSize = WindowSize;
++    WindowSize = DarwinDynamicHighWindowSize (Map, MapSize, Stride, BLOCK_SIZE, &HighMin, &HighMax, &HighUsable);
++    FreePool (Map); Map = NULL;
++    Capacity = 0;
++    if (WindowSize == 0) { REFUSE (EFI_NOT_FOUND, "NO-HIGH: 0x%lx bytes of memory above 4 GiB, and a window takes at least 0x%lx", HighUsable, SIZE_1GB); }
++    WindowSize = (WindowSize > MAX_UINT64 - Trial) ? MAX_UINT64 : WindowSize + Trial;
++    if (!DarwinWindowSizeValid (WindowSize)) { REFUSE (EFI_LOAD_ERROR, STOP_LIMIT, WindowSize, DARWIN_WINDOW_MAX); }
++    // Again: the check above was for the size in the tree. The kernel adds the two, VirtualBase + MemorySize.
++    if (Kernel.Base > MAX_UINT64 - WindowSize) { REFUSE (EFI_LOAD_ERROR, STOP_LIMIT, WindowSize, MAX_UINT64 - Kernel.Base); }
++    Print (L"DARWINBOOT: window auto 0x%lx (config 0x%lx, high 0x%lx..0x%lx usable 0x%lx)\n",
++           WindowSize, ConfigWindowSize, HighMin, HighMax, HighUsable);
++  } else if (Trial != 0) {
++    REFUSE (EFI_UNSUPPORTED, "TRIAL: window-trial-24g=1 needs a window sized by the loader", 0, 0);
++  }
+   if (ExcludedOffset == MAX_UINTN) {
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);
+     Allocated = WindowSize;
+   } else {
+-    UINT64  ConfigWindowSize;
+-
+-    ConfigWindowSize = WindowSize;
+-    if (!DarwinBootArgDisabled (CommandLine, "window-auto=0")) {
+-      EFI_MEMORY_DESCRIPTOR  *AutoMap;
+-      UINTN                  AutoCap;
+-      UINTN                  AutoMapSize;
+-      UINTN                  AutoKey;
+-      UINTN                  AutoStride;
+-      UINT64                 HighMin;
+-      UINT64                 HighMax;
+-      UINT64                 HighUsable;
+-      UINT64                 DynSize;
+-
+-      AutoMap = NULL;
+-      AutoCap = 0;
+-      AutoMapSize = 0;
+-      if (!EFI_ERROR (GetMap (&AutoMap, &AutoCap, &AutoMapSize, &AutoKey, &AutoStride))) {
+-        DynSize = DarwinDynamicHighWindowSize (
+-                    AutoMap,
+-                    AutoMapSize,
+-                    AutoStride,
+-                    BLOCK_SIZE,
+-                    0x10000000ULL,
+-                    0x400000000ULL,
+-                    ConfigWindowSize,
+-                    &HighMin,
+-                    &HighMax,
+-                    &HighUsable
+-                    );
+-        if (DarwinWindowSizeValid (DynSize) && (Kernel.Base <= MAX_UINT64 - DynSize)) {
+-          WindowSize = DynSize;
+-          Print (L"DARWINBOOT: window auto 0x%lx (config 0x%lx, high 0x%lx..0x%lx usable 0x%lx)\n",
+-                 (UINT64)WindowSize, (UINT64)ConfigWindowSize, (UINT64)HighMin, (UINT64)HighMax, (UINT64)HighUsable);
+-        }
+-      }
+-      if (AutoMap != NULL) { FreePool (AutoMap); }
+-    }
+     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
+     Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+-    if (EFI_ERROR (Status) && (WindowSize != ConfigWindowSize)) {
+-      Print (L"DARWINBOOT: window auto 0x%lx failed (%r), falling back to config 0x%lx\n",
+-             (UINT64)WindowSize, Status, (UINT64)ConfigWindowSize);
+-      WindowSize = ConfigWindowSize;
+-      HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
+-      Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+-    }
+     Allocated = HeadSize;
+   }
+   if (EFI_ERROR (Status)) { goto Fail; }
++  Tables = DarwinBootTables (Address, Kernel.Base, WindowSize);
++  if ((Tables == 0) || (Tables > DARWIN_BOOT_TABLES)) {
++    REFUSE (EFI_LOAD_ERROR, "TABLES: the kernel would need %lu pages for its first tables (0: no such window), and it has %lu", Tables, DARWIN_BOOT_TABLES);
++  }
+   PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+   ArgsAddress = Layout.Args;
+   TreeAddress = Layout.Tree;
+@@ -1200,8 +1150,7 @@ Boot (
+   Used = Layout.Used;
+   if (Used > WindowSize - BLOCK_SIZE) {
+     Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
+-    Status = EFI_BAD_BUFFER_SIZE;
+-    goto Fail;
++    REFUSE (EFI_BAD_BUFFER_SIZE, "SIZE: the image takes 0x%lx bytes, more than a window of 0x%lx has room for", Used, WindowSize);
+   }
+   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
+   for (Index = 0; Index < Kernel.Count; Index++) {
+@@ -1250,6 +1199,7 @@ Boot (
+   FreePool (TreePath); TreePath = NULL;
+   Root->Close (Root); Root = NULL;
+   // Every file is read; the block device is asked once more, and only for a tree that wants the record.
++  mStop = STOP_MEMMAP;
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   FirmwareFdt = ((InputsOffset != MAX_UINTN) || (OutsideOffset != MAX_UINTN)) ? LocateFirmwareFdt (Map, MapSize, Stride) : 0;
+@@ -1331,8 +1281,7 @@ Boot (
+     // The table as this map gives it; the map ExitBootServices accepts decides the one XNU reads.
+     Excluded = (UINT8 *)(UINTN)(TreeAddress + ExcludedOffset);
+     if (!DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
+-      Status = EFI_LOAD_ERROR;
+-      goto Fail;
++      REFUSE (EFI_LOAD_ERROR, STOP_TAKEN, HeadSize, Address);
+     }
+     Print (L"DARWINBOOT: window head=0x%lx usable=0x%lx excluded ranges=%lu of %lu\n",
+            HeadSize, Args->MemorySizeActual, (UINT64)ExcludedCount, (UINT64)ExcludedCapacity);
+@@ -1379,7 +1328,7 @@ Boot (
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+     if (EFI_ERROR (Status)) {
+       if (Attempt == 0) { goto Fail; }
+-      CpuDeadLoop ();
++      ColdReset ();
+     }
+     // No boot service runs between this map and ExitBootServices, so the records and the tables describe the
+     // memory XNU gets and the free memory outside it.
+@@ -1412,14 +1361,14 @@ Boot (
+     }
+     if ((Excluded != NULL) &&
+         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
+-      if (Attempt == 0) { Status = EFI_LOAD_ERROR; goto Fail; }
+-      CpuDeadLoop ();
++      if (Attempt == 0) { REFUSE (EFI_LOAD_ERROR, STOP_TAKEN, HeadSize, Address); }
++      ColdReset ();
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+       if (Excluded == NULL) {
+         DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+-        CpuDeadLoop ();
++        ColdReset ();
+       }
+       // The usable memory behind the head leaves the data cache as the head does in DarwinEnter. An excluded
+       // range is not touched: the firmware may not even map it.
+@@ -1430,11 +1379,11 @@ Boot (
+       }
+       if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
+       DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
+-      CpuDeadLoop ();
++      ColdReset ();
+     }
+-    if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
++    if (Status != EFI_INVALID_PARAMETER) { ColdReset (); }
+   }
+-  CpuDeadLoop ();
++  ColdReset ();
+   return EFI_ABORTED;
+ Fail:
+   if (Root != NULL) { Root->Close (Root); }
+@@ -1450,7 +1399,23 @@ Fail:
+   return Status;
+ }
+ 
+-STATIC UNIXNU_LOADER_PROTOCOL mLoader = { UNIXNU_LOADER_REVISION, Boot };
++// Boot () returns only when it has started nothing. The firmware's log then shows why, over the whole screen like the hand-off, and
++// the caller decides what comes next.
++STATIC
++EFI_STATUS
++EFIAPI
++BootOrExplain (UNIXNU_LOADER_PROTOCOL *This, CONST UNIXNU_LOADER_BOOT_REQUEST *Request)
++{
++  EFI_STATUS  Status;
++
++  Status = Boot (This, Request);
++  DEBUG ((DEBUG_ERROR, "\f\n\n\nDARWINBOOT STOP "));
++  DEBUG ((DEBUG_ERROR, mStop, mFound, mLimit));
++  DEBUG ((DEBUG_ERROR, "\n"));
++  return Status;
++}
++
++STATIC UNIXNU_LOADER_PROTOCOL mLoader = { UNIXNU_LOADER_REVISION, BootOrExplain };
+ 
+ STATIC
+ EFI_STATUS
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 4d403b8073a4735d3e8dca7f07d89180edd87aa6..214e67109e4413ec7bea2827976ef6dcaf2afaba 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -11,10 +11,10 @@
+   DarwinBoot.c
+   PackedRamdisk.h
+   MemoryWindow.h
++  WindowSize.h
+   LoaderInputs.h
+   BootArgs.h
+   BootVideo.h
+-  DiagFont.h
+   Entry.S
+ 
+ [Packages]
+@@ -30,6 +30,7 @@
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
++  UefiRuntimeServicesTableLib
+ 
+ [Protocols]
+   gUniXNULoaderProtocolGuid ## PRODUCES
+diff --git a/DarwinBootPkg/Driver/DiagFont.h b/DarwinBootPkg/Driver/DiagFont.h
+deleted file mode 100644
+index 2ea15a28fe1ad2ddddf1cbbac766aeceb9243183..0000000000000000000000000000000000000000
+--- a/DarwinBootPkg/Driver/DiagFont.h
++++ /dev/null
+@@ -1,92 +0,0 @@
+-/**
+-  Copyright (C) 2008, The Android Open Source Project, All rights reserved.
+-
+-  Redistribution and use in source and binary forms, with or without
+-  modification, are permitted provided that the following conditions are met:
+-
+-  - Redistributions of source code must retain the above copyright
+-    notice, this list of conditions and the following disclaimer.
+-
+-  - Redistributions in binary form must reproduce the above
+-    copyright notice, this list of conditions and the following
+-    disclaimer in the documentation and/or other materials provided
+-    with the distribution.
+-
+-  THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED
+-  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT
+-  ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
+-  BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+-  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+-  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+-  BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+-  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+-  OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+-  IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-**/
+-
+-#ifndef _FONT_H_
+-#define _FONT_H_
+-
+-//
+-// Font Dimension
+-//
+-#define FONT_WIDTH  5
+-#define FONT_HEIGHT 16
+-
+-//
+-// 5x12 Font
+-//
+-#define GLYPH_FONT                        \
+-{                                         \
+-  0x0000000000000000, 0x0842108000020084, \
+-  0x0005294000000000, 0x15F528000000295F, \
+-  0x1C52F88000023E94, 0x088556400004D542, \
+-  0x04528800000B2725, 0x0002108000000000, \
+-  0x0421108800821042, 0x1084108200221108, \
+-  0x0957548000000000, 0x3E42000000000084, \
+-  0x0000000000223000, 0x3E00000000000000, \
+-  0x0000000000471000, 0x0884420000008442, \
+-  0x2318A88000022A31, 0x08429880000F9084, \
+-  0x1108C5C0000F8444, 0x1C4443E000074610, \
+-  0x14A62100000423E9, 0x26D087E000074610, \
+-  0x1E10C5C000074631, 0x088443E000010844, \
+-  0x1D18C5C000074631, 0x3D18C5C000074610, \
+-  0x08E2000000471000, 0x08E2000000223000, \
+-  0x0222220000082082, 0x01F00000000003E0, \
+-  0x2082082000008888, 0x1108C5C000020084, \
+-  0x2B98C5C0000F05B5, 0x2318A8800008C63F, \
+-  0x1D2949E00007CA52, 0x0210C5C000074421, \
+-  0x252949E00007CA52, 0x1E1087E0000F8421, \
+-  0x1E1087E000008421, 0x0210C5C000074639, \
+-  0x3F18C6200008C631, 0x084211C000071084, \
+-  0x1084238000032508, 0x0654C6200008C525, \
+-  0x02108420000F8421, 0x2B5DC6200008C631, \
+-  0x2B59CE200008C739, 0x2318C5C000074631, \
+-  0x1F18C5E000008421, 0x2318C5C001075631, \
+-  0x1F18C5E00008C525, 0x1C10C5C000074610, \
+-  0x084213E000021084, 0x2318C62000074631, \
+-  0x1518C6200002114A, 0x2B18C620000556B5, \
+-  0x08A546200008C54A, 0x08A5462000021084, \
+-  0x088443E0000F8442, 0x0421084E00E10842, \
+-  0x0821042000084108, 0x1084210E00E42108, \
+-  0x0008A88000000000, 0x0000000001F00000, \
+-  0x0000010400000000, 0x20E00000000B663E, \
+-  0x22F084200007C631, 0x22E0000000074421, \
+-  0x23E84200000F4631, 0x22E000000007443F, \
+-  0x1E21498000010842, 0x22E000001D187A31, \
+-  0x26D084200008C631, 0x0860100000071084, \
+-  0x10C020000C94A108, 0x0A9084200008A4A3, \
+-  0x084210C000071084, 0x2AB000000008D6B5, \
+-  0x26D000000008C631, 0x22E0000000074631, \
+-  0x22F000000210BE31, 0x23E0000021087A31, \
+-  0x26D0000000008421, 0x22E0000000074506, \
+-  0x04F1080000064842, 0x23100000000B6631, \
+-  0x2310000000022951, 0x23100000000556B5, \
+-  0x151000000008A884, 0x231000001D185B31, \
+-  0x11F00000000F8444, 0x0642109801821084, \
+-  0x0842108000021084, 0x3042108300321084, \
+-  0x0004D64000000000, 0x0000000000000000  \
+-};
+-
+-#endif /* _FONT_H_ */
+diff --git a/DarwinBootPkg/Driver/MemoryWindow.h b/DarwinBootPkg/Driver/MemoryWindow.h
+index ba3b70a0dc11b69a6dbd64181b7de9de92d1e035..ce3de9344d137a7162c3c1b27ba7ca5d54f50479 100644
+--- a/DarwinBootPkg/Driver/MemoryWindow.h
++++ b/DarwinBootPkg/Driver/MemoryWindow.h
+@@ -429,9 +429,9 @@ DarwinOutsideRanges (
+ 
+ 
+ // Dynamic window sizing for high DRAM banks (>= 4 GiB) when the kernel supports excluded ranges.
+-// Scans usable descriptors (conventional + loader memory) at or above 4 GiB, aligns the bounding
+-// span outward to Block (2 MiB), clamps to MaxWindow (16 GiB), and returns the resulting size
+-// when the high bank holds at least 1 GiB of usable memory; otherwise returns FallbackSize.
++// Scans usable descriptors (conventional + loader memory) at or above 4 GiB and returns their bounding span, aligned
++// outward to Block (2 MiB). 0 when that is less than 1 GiB of usable memory. The span is never cut to a limit: the
++// caller refuses one that is no valid window, and so also MAX_UINT64, for one that leaves the address space.
+ STATIC
+ UINT64
+ DarwinDynamicHighWindowSize (
+@@ -439,9 +439,6 @@ DarwinDynamicHighWindowSize (
+   UINTN       MapSize,
+   UINTN       Stride,
+   UINT64      Block,
+-  UINT64      MinWindow,
+-  UINT64      MaxWindow,
+-  UINT64      FallbackSize,
+   UINT64      *OutMinStart,
+   UINT64      *OutMaxEnd,
+   UINT64      *OutUsable
+@@ -453,21 +450,12 @@ DarwinDynamicHighWindowSize (
+   UINT64   MinStart;
+   UINT64   MaxEnd;
+   UINT64   Usable;
+-  UINT64   AlignedStart;
+-  UINT64   AlignedEnd;
+-  UINT64   Span;
+   BOOLEAN  Found;
+ 
+   MinStart = MAX_UINT64;
+   MaxEnd = 0;
+   Usable = 0;
+   Found = FALSE;
+-  if ((Block == 0) || ((Block & (Block - 1)) != 0)) {
+-    if (OutMinStart != NULL) { *OutMinStart = 0; }
+-    if (OutMaxEnd != NULL) { *OutMaxEnd = 0; }
+-    if (OutUsable != NULL) { *OutUsable = 0; }
+-    return FallbackSize;
+-  }
+   for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
+     if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), FALSE, &Start, &End)) {
+       continue;
+@@ -479,20 +467,11 @@ DarwinDynamicHighWindowSize (
+     Usable += End - Start;
+     Found = TRUE;
+   }
+-  if (OutMinStart != NULL) { *OutMinStart = Found ? MinStart : 0; }
+-  if (OutMaxEnd != NULL) { *OutMaxEnd = Found ? MaxEnd : 0; }
+-  if (OutUsable != NULL) { *OutUsable = Usable; }
+-  if (!Found || (Usable < 0x40000000ULL) || (MaxEnd <= MinStart)) {
+-    return FallbackSize;
+-  }
+-  AlignedStart = MinStart & ~(Block - 1);
+-  if (MaxEnd > MAX_UINT64 - (Block - 1)) { return FallbackSize; }
+-  AlignedEnd = (MaxEnd + Block - 1) & ~(Block - 1);
+-  Span = AlignedEnd - AlignedStart;
+-  if (Span > MaxWindow) { Span = MaxWindow & ~(Block - 1); }
+-  if ((Span < MinWindow) || ((Span & (Block - 1)) != 0)) {
+-    return FallbackSize;
+-  }
+-  return Span;
++  *OutMinStart = Found ? MinStart : 0;
++  *OutMaxEnd = MaxEnd;
++  *OutUsable = Usable;
++  if (Usable < 0x40000000ULL) { return 0; }
++  if (MaxEnd > MAX_UINT64 - (Block - 1)) { return MAX_UINT64; }
++  return ((MaxEnd + Block - 1) & ~(Block - 1)) - (MinStart & ~(Block - 1));
+ }
+ #endif
+diff --git a/DarwinBootPkg/Driver/WindowSize.h b/DarwinBootPkg/Driver/WindowSize.h
+index 7e722e333f83acf1e9c2ebcc0648f2dea81c718c..4bb187350d9b3f29a6f8c981df8d865d323781f0 100644
+--- a/DarwinBootPkg/Driver/WindowSize.h
++++ b/DarwinBootPkg/Driver/WindowSize.h
+@@ -1,9 +1,25 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #ifndef DARWINBOOT_WINDOW_SIZE_H
+ #define DARWINBOOT_WINDOW_SIZE_H
++// 24 GiB, the only place with the largest window: a device with 24 GB of RAM takes 0x579e00000. UniXNU's scripts/unixnu/devicetree.py checks the same.
++#define DARWIN_WINDOW_MAX   0x600000000ULL
++// What window-trial-24g=1 adds on a device with 16 GB, for the window of one with 24 GB. That memory does not exist and is excluded.
++#define DARWIN_WINDOW_TRIAL 0x200000000ULL
++// BOOTSTRAP_TABLE_SIZE of XNU with 4 KiB pages (osfmk/arm/pmap/pmap.h), in pages. More of them end in a loop in start.s, before anything is shown.
++#define DARWIN_BOOT_TABLES  48
++
+ // Allocation still requires one real conventional-memory run. This is a
+ // parser bound, never a declaration of available RAM or an allocation fallback.
+ static inline int DarwinWindowSizeValid(unsigned long long size) {
+-  return size >= 0x10000000ULL && size <= 0x400000000ULL && !(size & 0x1fffffULL);
++  return size >= 0x10000000ULL && size <= DARWIN_WINDOW_MAX && !(size & 0x1fffffULL);
++}
++
++// The pages start.s fills before the MMU is on: a root and one page for every GiB touched, for the window at its physical and at its
++// virtual address. 0 when there is no such window: empty, or beyond the last address.
++static inline unsigned long long DarwinBootTables(unsigned long long physical, unsigned long long linked, unsigned long long size) {
++  if (size == 0 || size - 1 > ~0ULL - physical || size - 1 > ~0ULL - linked) return 0;
++  physical &= ~0x1fffffULL;
++  linked &= ~0x1fffffULL;
++  return 4 + ((physical + size - 1) >> 30) - (physical >> 30) + ((linked + size - 1) >> 30) - (linked >> 30);
+ }
+ #endif

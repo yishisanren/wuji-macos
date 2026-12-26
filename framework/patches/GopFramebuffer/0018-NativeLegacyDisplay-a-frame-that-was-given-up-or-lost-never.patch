@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 14:36:27 +0800
+Subject: [PATCH] NativeLegacyDisplay: a frame that was given up or lost never
+ stays on the panel
+
+The family gives a frame up after five seconds. The GPU client could still have it, and draw it over the ones after it.
+
+- One that no client has yet is taken back (native_legacy_gpu_revoke). One that the client has is waited for: nothing is drawn before its end is
+  reported, or for four seconds, for the family gives up the next one after five. Then the CPU draws, once the GPU's last command is over, and if the
+  client comes back after all, what is on show is drawn again. stop() does the same, and waits for two seconds.
+- native_legacy_gpu_over says that the driver is done with a report, whether the frame was shown or given up.
+- A frame that was handed back at the offer (early-retire) and then lost is drawn again by the CPU, if none is behind it. Its client leaves that memory
+  alone until the next frame is handed back, which is what the GPU's copy relies on, too. The driver keeps the memory and the rectangles for that.
+- Three scaled frames lost in a row: the 60 that the CPU draws are counted from there.
+
+The presenter: a client that asks for the next frame without having reported the last one has lost that. A mapping is kept only for a connection that is
+still there, and used only for its own.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeGOPPresenter.cpp  | 56 +++++++++++++++---------
+ NativeLegacyDisplay.cpp | 95 ++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 115 insertions(+), 36 deletions(-)
+
+diff --git a/NativeGOPPresenter.cpp b/NativeGOPPresenter.cpp
+index 54e5c98a13b6d41073c29bbc881028aa2222706c..3c3b8ace100a85c8126bff6cd6358b82ea388568 100644
+--- a/NativeGOPPresenter.cpp
++++ b/NativeGOPPresenter.cpp
+@@ -23,6 +23,7 @@ volatile uint64_t native_gop_wait_ring[64][3];volatile uint32_t native_gop_wait_
+ int proc_selfpid(void);
+ IOService *native_gop_presenter_create(void);
+ bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t frame);
++bool native_gop_gpu_revoke(uint64_t frame);
+ void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
+ // Provided by the display driver: finishes (status 0) or fails the swap that was offered under that number; kIOReturnUnsupported: no client had it.
+ void native_legacy_gpu_finished(void *display,uint64_t frame,int status);
+@@ -63,6 +64,7 @@ public:
+     static void handoffClose(const void *who) {if(gHandoff)gHandoff->abandonSwap(who);}
+     static IOMemoryDescriptor *handoffMemory();
+     bool offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t frame);
++    bool revoke(uint64_t frame);
+ private:
+     IOReturn transfer(task_t,const NGPPresent &,NGPTransfer *);
+ public:
+@@ -156,12 +158,24 @@ bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t
+     }
+     IOLockUnlock(gate);return accepted;
+ }
++// Takes that frame back, if the client has not got it: it is not reported then. One that the client has is the client's until it reports it or goes.
++bool NativeGOPPresenter::revoke(uint64_t frame) {
++    IOLockLock(gate);
++    IOMemoryDescriptor *memory=swap.offered && !swap.delivered && swap.frame==frame?swap.memory:nullptr;
++    if(memory)swap={};
++    IOLockUnlock(gate);
++    if(memory)memory->release();
++    return memory!=nullptr;
++}
+ IOReturn NativeGOPPresenter::waitSwap(const void *who,task_t task,uint64_t timeoutMs,NGPSwap *out) {
+     if(!gpuMode)return kIOReturnUnsupported;
+     if(timeoutMs>1000)timeoutMs=1000;
+     uint64_t deadline;clock_interval_to_deadline((uint32_t)timeoutMs,kMillisecondScale,&deadline);
+     const uint64_t began=mach_absolute_time();
+     native_gop_wait_stats[0]=native_gop_wait_stats[0]+1;native_gop_wait_stats[2]=timeoutMs;
++    // It asks for the next one and has not finished the last: the report did not get through, and nobody else would ever end that frame.
++    IOLockLock(gate);const uint64_t unfinished=swap.delivered && swap.taker==who?swap.sequence:0;IOLockUnlock(gate);
++    if(unfinished)completeSwap(unfinished,kIOReturnAborted);
+     IOLockLock(gate);
+     gpuClient=true;server=who;
+     while(online && (!swap.offered || swap.delivered)) {
+@@ -191,39 +205,38 @@ IOReturn NativeGOPPresenter::waitSwap(const void *who,task_t task,uint64_t timeo
+     IOMemoryDescriptor *memory=swap.memory;memory->retain();
+     const uint64_t sequence=swap.sequence,stride=swap.stride;const uint32_t width=swap.width,height=swap.height,format=swap.format;
+     IOMemoryMap *map=nullptr;uint32_t id=0;
+-    for(Kept &k:kept)if(k.map && k.memory==memory && k.task==task && k.map->getLength()==memory->getLength()) {
++    for(Kept &k:kept)if(k.map && k.memory==memory && k.task==task && k.owner==who && k.map->getLength()==memory->getLength()) {
+         map=k.map;map->retain();id=k.id;k.used=++keptUse;break;
+     }
+     IOLockUnlock(gate);
+     // The frame's pages go into the client's task here, writable like any import (the GPU maps them for reading; the kernel pins and maintains them).
+-    if(!map) {
+-        map=memory->createMappingInTask(task,0,kIOMapAnywhere);
+-        if(map && map->getVirtualAddress()) {
+-            IOLockLock(gate);
++    if(!map)map=memory->createMappingInTask(task,0,kIOMapAnywhere);
++    const bool mapped=map && map->getVirtualAddress();
++    IOLockLock(gate);
++    const bool ours=swap.offered && swap.sequence==sequence;   // the client may have gone meanwhile: then nobody would ever let go of a kept mapping
++    Kept old={};
++    if(mapped && ours) {
++        if(!id) {
+             Kept *victim=&kept[0];
+             for(Kept &k:kept) {if(!k.map) {victim=&k;break;} if(k.used<victim->used)victim=&k;}
+-            Kept old=*victim;
++            old=*victim;
+             memory->retain();map->retain();task_reference(task);
+             id=++keptId;if(!id)id=++keptId;
+             *victim={memory,map,task,id,++keptUse,who};
+-            IOLockUnlock(gate);
+-            OSSafeReleaseNULL(old.map);OSSafeReleaseNULL(old.memory);if(old.task)task_deallocate(old.task);
+         }
++        swap.map=map;
++        out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
++        out->width=width;out->height=height;out->format=format;out->reserved=id;
+     }
++    // The client does not get this frame, and could not complete it: the display driver draws it. None is offered until the client waits again.
++    auto lost=swap;if(ours && !mapped){swap={};gpuClient=false;}
++    IOLockUnlock(gate);
++    OSSafeReleaseNULL(old.map);OSSafeReleaseNULL(old.memory);if(old.task)task_deallocate(old.task);
+     memory->release();
+-    IOLockLock(gate);
+-    const bool ours=swap.offered && swap.sequence==sequence;
+-    if(!map || !map->getVirtualAddress() || !ours) {
+-        // The client does not get this frame, and could not complete it: the display driver draws it. None is offered until the client waits again.
+-        auto lost=swap;if(ours){swap={};gpuClient=false;}
+-        IOLockUnlock(gate);OSSafeReleaseNULL(map);__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
+-        if(ours){lost.memory->release();native_legacy_gpu_finished(lost.display,lost.frame,kIOReturnUnsupported);}
+-        return kIOReturnNoMemory;
+-    }
+-    swap.map=map;
+-    out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
+-    out->width=width;out->height=height;out->format=format;out->reserved=id;
+-    IOLockUnlock(gate);return kIOReturnSuccess;
++    if(mapped && ours)return kIOReturnSuccess;
++    OSSafeReleaseNULL(map);__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
++    if(ours){lost.memory->release();native_legacy_gpu_finished(lost.display,lost.frame,kIOReturnUnsupported);}
++    return kIOReturnNoMemory;
+ }
+ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
+     IOLockLock(gate);
+@@ -268,6 +281,7 @@ extern "C" bool native_gop_gpu_offer(IOService *presenter,void *display,IOMemory
+     NativeGOPPresenter *p=OSDynamicCast(NativeGOPPresenter,presenter);
+     return p && p->offer(display,memory,stride,width,height,format,frame);
+ }
++extern "C" bool native_gop_gpu_revoke(uint64_t frame) {return gHandoff && gHandoff->revoke(frame);}
+ // Entry points for the GPU client that reaches the hand-off through an already admitted connection (the Adreno accelerator's user client, which
+ // the original sandbox profiles allow where they do not allow this service): op 0 mode, 2 wait for a frame, 3 complete it (the NGP_METHOD_*
+ // numbers). Same checks as the service's own methods; sizes are the wire records'. who: that connection, which says when it closes.
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 4943410d1d6f7a74a58497e1e82c8eb8b3438761..65c5f1690c1691c7c94f579421ac03b138a4fe73 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -60,6 +60,10 @@ extern "C" void native_legacy_retirement_observed(IOService *);
+ // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU). Width and height
+ // are the frame's; the client resamples one of another size than the panel. frame: its number, which comes back with the report.
+ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t frame);
++// The family gave that frame up. True: nobody has it, or will. False: the client does, writes the scanout when it likes, and reports it in the end.
++// over: the driver is done with the report, whether the frame was shown or not; once for each that was taken and not revoked.
++extern "C" bool native_legacy_gpu_revoke(uint64_t frame);
++extern "C" void native_legacy_gpu_over(uint64_t frame);
+ // The board's GPU: the last fence it was given (0: it is not up), and a wait for one, for ns at most, 0 to look only: 0 reached, ETIMEDOUT not
+ // yet, anything else no such fence (any more).
+ extern "C" uint32_t pandora_gpu_issued(void) __attribute__((weak_import));
+@@ -576,9 +580,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     //   it does, handed back          1        the frame     1      early-retire, at the offer. finishGpuSwap() lets the next one begin and no
+     //                                                               more: this one is out of the queue, and lost if the GPU failed.
+     //   handed back                   0           -          -      Out of the queue, its client told. Its memory is on show until the next is.
+-    // cancelSwapsAfterTimeout() and stop() forget what is under way: a copy that ends later finds no gpuRequest, or one with another gpuFrame.
++    //   given up, with the client     0           -          -      cancelSwapsAfterTimeout(): gpuOut has its number, and it may be written at any time.
++    //                                                               Nothing is drawn before finishGpuSwap(gpuOut), or gpuOutUntil. One that no
++    //                                                               client has yet is taken back instead.
+     const OriginalLegacySwapRequest *gpuRequest=nullptr;
+-    uint64_t gpuTraceRequest=0;
+     uint64_t gpuLength=0;
+     bool gpuBypass=false;
+     // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
+@@ -1447,6 +1452,7 @@ public:
+         auto action=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+             Args *a=static_cast<Args *>(a0);
+             if(a->busy){a->display->gpuLate=true;a->display->gpuLateFence=a->fence;}
++            native_legacy_gpu_over(a->frame);
+             a->display->finishGpuSwap(a->frame,a->status);return kIOReturnSuccess;
+         };
+         if(loop)loop->runAction(action,this,&args);else action(this,&args,nullptr,nullptr,nullptr);
+@@ -1461,7 +1467,9 @@ public:
+             // the next frame would be drawn by the CPU while the GPU still draws the one before it.
+             d->primary=false;
+             if(d->retryTimer)d->retryTimer->cancelTimeout();
++            if(d->gpuRequest && !native_legacy_gpu_revoke(d->gpuFrame))d->gpuOut=d->gpuFrame;
+             d->transferred=false;d->gpuRequest=nullptr;d->gpuRetired=false;
++            OSSafeReleaseNULL(d->shown.memory);
+             d->disarmFenceWatch();
+             d->directToBoot();
+             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
+@@ -1485,6 +1493,8 @@ public:
+         }
+         if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
+         else revoke(this,nullptr,nullptr,nullptr,nullptr);
++        // Whoever has the scanout next is not to find a frame of ours in it. Two seconds: a client that hangs does not hang this.
++        for(unsigned n=0;n<200 && __atomic_load_n(&gpuOut,__ATOMIC_RELAXED);++n)IOSleep(10);
+         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
+         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+@@ -1633,9 +1643,9 @@ public:
+     IOTimerEventSource *retryTimer;   // no initializer: IOKit objects are zero-allocated
+     void retryHead() {
+         Tracked *t=trackedAs(pendingSwapRequest());
+-        if(!t || transferred || timedKickDeferred || snapshotPin.kickDeferred || !retryTimer || !ready())return;
+-        if(gpuLate){retryTimer->setTimeoutUS(100000);return;}   // not tried yet: it waits for the GPU
+-        if(t->retried)return;
++        if((!t && !lost) || transferred || timedKickDeferred || snapshotPin.kickDeferred || !retryTimer || !ready())return;
++        if(gpuLate || gpuOutUntil){retryTimer->setTimeoutUS(100000);return;}   // not tried yet: it waits for the GPU
++        if(!t || t->retried)return;
+         t->retried=true;retryTimer->setTimeoutUS(4000);
+     }
+     static void retryFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->retryTick();}
+@@ -1659,7 +1669,7 @@ public:
+             stat(2);return;
+         }
+         const OriginalLegacySwapRequest *request=pendingSwapRequest();
+-        if(!request){stat(4);return;}
++        if(!request){stat(4);if(lost && !gpuStillWrites())drawShown();return;}
+         if(presentNotDue(request) || gpuStillWrites())return;
+         // This bounded first-frame transfer preserves the original queue's
+         // resource ownership. Separately gated retirement follows the copy;
+@@ -1800,11 +1810,11 @@ public:
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+-            shadowValid=false;gpuRequest=request;gpuTraceRequest=traceId(request);gpuLength=length;gpuScales=gpuScaled;transferred=true;
++            shadowValid=false;gpuRequest=request;gpuLength=length;gpuScales=gpuScaled;transferred=true;
+             // The compositor renders the next frame only after this swap retires, so retiring at the end of the copy serialized render and
+             // copy (int-243: about 4.4 ms render then about 3 ms copy per frame). Retire now: the presenter holds its own reference to this
+             // frame's memory, the previous frame's copy has finished (transferred held this one back), and the next swap still waits for
+-            // the copy because transferred stays set until finishGpuSwap. Not a scaled one: this one's memory is needed if the GPU fails.
++            // the copy because transferred stays set until finishGpuSwap. If the GPU fails, drawShown() has it. Not a scaled one, which fails more.
+             if(gpuScaled)return;
+             unsigned early=1;PE_parse_boot_argn("early-retire",&early,sizeof(early));
+             if(early==1 && retireSwap(request,true,0)) {
+@@ -1893,7 +1903,7 @@ public:
+         finishTransfer(request,false,mach_absolute_time());
+     }
+     // The number of the last frame offered to the GPU; what is reported of another one is not about the one under way. gpuScales: that one is scaled.
+-    uint64_t gpuFrame;              // no initializers from here to gpuLateFence: IOKit objects are zero-allocated
++    uint64_t gpuFrame;              // no initializers from here to lost: IOKit objects are zero-allocated
+     bool gpuScales;
+     // Three scaled frames in a row that the GPU client took and lost: the CPU draws the next 60, slowly, then the GPU is asked again. A frame of the
+     // panel's own size starts over.
+@@ -1911,24 +1921,37 @@ public:
+         *fence=pandora_gpu_issued();
+         return *fence && pandora_gpu_wait(*fence,ns)==ETIMEDOUT;
+     }
+-    bool gpuStillWrites() {return gpuLate && (gpuLate=pandora_gpu_wait(gpuLateFence,0)==ETIMEDOUT);}
++    // gpuOut: the family gave this one up, and the client still has it. It is waited for until gpuOutUntil, four seconds: the family gives up the next
++    // one after five. A client that hangs for longer has only its last command waited for; what it may do much later finishGpuSwap() puts right.
++    uint64_t gpuOut,gpuOutUntil;
++    bool gpuStillWrites() {
++        if(gpuOutUntil) {
++            if(mach_absolute_time()<gpuOutUntil)return true;
++            gpuOutUntil=0;gpuLate=gpuBusy(0,&gpuLateFence);native_legacy_gpu_over(gpuOut);
++        }
++        return gpuLate && (gpuLate=pandora_gpu_wait(gpuLateFence,0)==ETIMEDOUT);
++    }
+     // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
+     // kIOReturnUnsupported: the client was never given the frame.
+     void finishGpuSwap(uint64_t frame,int status) {
++        if(frame==gpuOut) {
++            // It may have come over what the family has on show, and is not a frame of the family's any more: the next one goes, or that one again.
++            gpuOut=gpuOutUntil=0;lost=true;shadowValid=false;kickSwapQueue();return;
++        }
+         const OriginalLegacySwapRequest *request=gpuRequest;
+         if(!request || frame!=gpuFrame)return;
+         gpuRequest=nullptr;
+         if(gpuScales && !status)gpuScaleFailures=0;
+         if(status && status!=kIOReturnUnsupported) {
+             if(Tracked *t=gpuRetired?nullptr:trackedAs(request))t->gpuFailed=true;
+-            if(gpuScales && ++gpuScaleFailures==3)IOLog("NativeLegacyDisplay: the GPU does not scale (%x), the CPU does\n",unsigned(status));
++            if(gpuScales && ++gpuScaleFailures==3){gpuScaleSkipped=0;IOLog("NativeLegacyDisplay: the GPU does not scale (%x), the CPU does\n",unsigned(status));}
+         }
+         if(gpuRetired) {
+-            // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
+-            // (the next one takes the CPU copy).
++            // The swap retired when the client took it; its copy ending only releases the next frame. After a failed copy the CPU draws: the next one, or
++            // this one again if there is none.
+             gpuRetired=false;
+             if(status==0)native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
+-            else {native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypass=true;}
++            else {native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypass=true;lost=true;}
+             transferred=false;kickSwapQueue();return;
+         }
+         if(status==0) {
+@@ -1941,6 +1964,42 @@ public:
+         if(gpuScales && &sheng_display_standby_off_wanted && sheng_display_standby_off_wanted())return;
+         gpuBypass=true;kickSwapQueue();
+     }
++    // The frame handed back last. Its client leaves that memory alone until the next is handed back. lost: the panel does not show it, because the GPU
++    // failed after that, or because a frame the family gave up came over it. With none in the queue it is drawn again, by the CPU.
++    struct {IOMemoryDescriptor *memory;uint64_t stride;uint32_t from[4],to[4];bool half,retried;} shown;
++    bool lost;
++    void noteShown(const OriginalLegacySwapRequest *request) {
++        OSSafeReleaseNULL(shown.memory);
++        shown.retried=lost=false;
++        OSObject *surface=surfaceOf(request);
++        if(!surface || !(shown.memory=native_legacy_surface_descriptor(surface)))return;
++        shown.memory->retain();
++        shown.stride=native_legacy_surface_stride(surface);
++        shown.half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));
++        memcpy(shown.from,reinterpret_cast<const unsigned char *>(request)+kRequestRect0,sizeof(shown.from));
++        memcpy(shown.to,reinterpret_cast<const unsigned char *>(request)+kRequestRect1,sizeof(shown.to));
++    }
++    void drawShown() {
++        // As in retryTick(): not on a panel that is to be dark. pushLater() comes when it is lit. A black one (no memory) lights nothing.
++        if((shown.memory && &sheng_display_standby_off_wanted && sheng_display_standby_off_wanted()) || snapshotPin.deferFallbackKickIfActive())return;
++        PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        IOMemoryMap *source=nullptr;
++        if(!PE_current_console(&video) && native_legacy_prepare_scanout() &&
++           (!shown.memory || ((source=shown.memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)) && source->getVirtualAddress()))) {
++            auto *panel=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
++            if(source) {
++                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
++                flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
++                lost=!native_legacy_blit_scaled(panel,bootMapping->getLength(),video.v_rowBytes,
++                    width,height,reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),shown.stride,shown.from,shown.to,
++                    shown.half,shown.half?halfTable():nullptr,0xff000000U,0xff000000U);
++            } else lost=!native_legacy_fill_pixels(panel,bootMapping->getLength(),video.v_rowBytes,width,height,0xff000000U);
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++        OSSafeReleaseNULL(source);
++        if(!lost)native_legacy_transfer_observed(kIOReturnSuccess,nullptr,(uint64_t)width*height*4);
++        else if(!shown.retried && retryTimer){shown.retried=true;retryTimer->setTimeoutUS(4000);}
++    }
+     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
+     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
+     uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
+@@ -1954,6 +2013,7 @@ public:
+         if(!retirementEnabled(force))return false;
+         if(!activateOnlyPendingSwap(request))return false;
+         scanReturnRetired(request);
++        noteShown(request);
+         stat(11);note(6,-1,request);
+         track();
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+@@ -2019,7 +2079,12 @@ public:
+         snapshotPin.cancelPendingWork();
+         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+         memset(tracked,0,sizeof(tracked));   // the family empties its queue next, without a kick
+-        if(gpuRequest)gpuLate=gpuBusy(0,&gpuLateFence);
++        if(gpuRequest) {
++            if(!native_legacy_gpu_revoke(gpuFrame)) {
++                gpuOut=gpuFrame;
++                uint64_t wait=0;nanoseconds_to_absolutetime(4000000000ull,&wait);gpuOutUntil=mach_absolute_time()+wait;
++            } else if(gpuRetired){lost=true;pushLater();}   // handed back, and now nobody draws it
++        }
+         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is

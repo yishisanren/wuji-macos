@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:01:30 +0800
+Subject: [PATCH] metal: what Core Image's additional arguments are (comment)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index e82d5e029aa2f72b24daa17bb0329fe4e5367c21..10b7efef878398bead5836c5e22ffe4036eec349 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1214,7 +1214,8 @@ static NSString *compileArguments(MTLCompileOptions *options) {
+  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
+   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
+  }];
+- // Core Image's own (Photo Booth's effects): the directory of its CIKernelMetalLib.h; one string, as a command line has it.
++ // Core Image's own (Photo Booth's effects): "-w" and two macros, one of which says that CIKernelMetalLib.h is in the source already;
++ // one string, as a command line has it.
+  const SEL moreSelector=sel_registerName("additionalCompilerArguments");
+  if([options respondsToSelector:moreSelector]) {
+   NSString *more=((id (*)(id,SEL))objc_msgSend)(options,moreSelector);

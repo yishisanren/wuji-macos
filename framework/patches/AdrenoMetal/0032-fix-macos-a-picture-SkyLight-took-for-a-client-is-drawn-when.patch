@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 08:40:07 +0800
+Subject: [PATCH] fix(macos): a picture SkyLight took for a client is drawn
+ when its flush returns
+
+SkyLight gives the surface to its reader right after commitAndWaitUntilSubmitted,
+which only waited until the work was scheduled: a screenshot could hold half a
+picture. In WindowServer, a command buffer that writes a surface named
+SL.<pid>:CaptureSurface is now waited for on the GPU; every other flush as before.
+
+As 2d3f5a7 of the opd2515 branch does (PR 9).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 25 ++++++++++++++++++++++++-
+ bridge/m48_wave1_host.mm     | 27 ++++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 84e97bec70c72c2d30e6de7e2b01234edad3a456..95b8cf3d59740313366a63df28d26a2634776d2d 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5218,7 +5218,30 @@ static char kUserDictionaryKey;
+ // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
+ - (CFTimeInterval)kernelStartTime {return 0;}
+ - (CFTimeInterval)kernelEndTime {return 0;}
+-- (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
++#if TARGET_OS_OSX
++// Whether this command buffer writes a picture that SkyLight takes for a client: it names those SL.<pid>:CaptureSurface.
++- (BOOL)writesCapture {
++ std::lock_guard<std::mutex> lock(_writtenSurfaceLock);
++ for(IOSurfaceRef surface : _writtenSurfaces) {
++  NSString *name=CFBridgingRelease(IOSurfaceCopyValue(surface,kIOSurfaceName));
++  if([name isKindOfClass:[NSString class]] && [name hasPrefix:@"SL."] && [name hasSuffix:@":CaptureSurface"])return YES;
++ }
++ return NO;
++}
++#endif
++// SkyLight ends a flush with this, and gives a picture it took to its reader right away: such a one is drawn when this returns, everything
++// else only on its way. Asked before the commit, for a completed command buffer has let go of its surfaces; and the GPU alone is waited
++// for, as completion handlers can need the calling thread.
++- (BOOL)commitAndWaitUntilSubmitted {
++ BOOL capture=NO;
++#if TARGET_OS_OSX
++ capture=isRenderServer() && self.nativePresentation && waitSchedSurfaceEnabled() && [self writesCapture];
++#endif
++ [(id<MTLCommandBuffer>)self commit];
++ [self waitUntilScheduled];
++ if(capture && !self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0)return NO;
++ return !self.failedLocally;
++}
+ - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
+ - (CFTimeInterval)GPUEndTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,true):0;}
+ // An encoder whose runtime half `make` makes, on the encoding thread when that is on. A refused encoder is still an object: its calls
+diff --git a/bridge/m48_wave1_host.mm b/bridge/m48_wave1_host.mm
+index 71177ef6523557408e0d02c788622d3f4d130c73..8988f9f5cb02dec03dcfe1141ed0891ee4f9648c 100644
+--- a/bridge/m48_wave1_host.mm
++++ b/bridge/m48_wave1_host.mm
+@@ -45,6 +45,7 @@ static std::vector<uint64_t> gStencilStoreActions;
+ static std::atomic<uint32_t> gBlitEncoders{0};
+ static std::atomic<uint32_t> gBlitCopies{0};
+ static std::atomic<uint32_t> gWaitCalls{0};
++static std::atomic<int> gWaitResult{0};
+ static std::atomic<uint32_t> gWaitScheduledCalls{0};
+ static std::atomic<uint32_t> gPassResolveTexNonNull{0};
+ static std::atomic<uint32_t> gMissingCalls{0};
+@@ -114,7 +115,7 @@ uint64_t nmb_purge_age_ms(void) { return 5000; }
+ bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
+ bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
+ bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { gWaitScheduledCalls.fetch_add(1); return true; }
+-int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return 0; }
++int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return gWaitResult.load(); }
+ bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *cb) {
+     if (cb) const_cast<NmbCommandBuffer *>(cb)->native_pres = true;
+     return true;
+@@ -454,6 +455,10 @@ static id<MTLTexture> makeTex(id<MTLDevice> dev, NSUInteger samples) {
+     return [dev newTextureWithDescriptor:d];
+ }
+ 
++@protocol SubmitAndWait
++- (BOOL)commitAndWaitUntilSubmitted;
++@end
++
+ int main() {
+     @autoreleasepool {
+         const bool single = !getenv("NATIVE_METAL_SINGLE_SAMPLE") || strcmp(getenv("NATIVE_METAL_SINGLE_SAMPLE"), "0") != 0;
+@@ -614,6 +619,26 @@ int main() {
+             const bool isWS = strcmp(getprogname(), "WindowServer") == 0;
+             CHECK(gWaitCalls.load() == ((waitSurf && !isWS) ? 1u : 0u), "waitUntilScheduled surface GPU wait matches toggle + non-WS guard");
+             [cb waitUntilCompleted];
++
++            // commitAndWaitUntilSubmitted: in WindowServer only a picture SkyLight took for a client is waited for, by the name it has at that
++            // moment (one surface plays every part), and a failed wait is a failed submission.
++            const struct { NSString *name; bool capture; int wait; } pictures[] = {
++                {@"SL.612:CaptureSurface", true, 0}, {@"SL.612:CaptureSurface", true, -1}, {@"SL.612:Framebuffer", false, 0},
++                {@"SL.612:CaptureSurface2", false, 0}, {@"CA:CaptureSurface", false, 0}, {@"CaptureSurface", false, 0}, {nil, false, 0},
++            };
++            for (const auto &p : pictures) {
++                if (p.name) IOSurfaceSetValue(surf, kIOSurfaceName, (__bridge CFStringRef)p.name);
++                else IOSurfaceRemoveValue(surf, kIOSurfaceName);
++                id<MTLCommandBuffer> flush = [q commandBuffer];
++                [[flush renderCommandEncoderWithDescriptor:rp] endEncoding];
++                gWaitCalls.store(0); gWaitScheduledCalls.store(0); gWaitResult.store(p.wait);
++                const BOOL ok = [(id<SubmitAndWait>)flush commitAndWaitUntilSubmitted];
++                gWaitResult.store(0);
++                CHECK(ok == !(isWS && waitSurf && p.wait), "commitAndWaitUntilSubmitted says whether the capture was drawn");
++                CHECK(gWaitScheduledCalls.load() == 1, "commitAndWaitUntilSubmitted waits for scheduling once");
++                CHECK(gWaitCalls.load() == (waitSurf && (!isWS || p.capture) ? 1u : 0u), "commitAndWaitUntilSubmitted waits for the GPU for a capture only");
++                [flush waitUntilCompleted];
++            }
+             CFRelease(surf);
+         }
+ 

@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 14:36:27 +0800
+Subject: [PATCH] The scanout tries again a kernel that it could not make
+
+One failure, of the first frame even, kept scaled and half-float frames with
+the display driver's CPU copy until WindowServer was started again. Now it is
+tried again after a second. Until then a frame goes the way it went.
+
+The switch for copying half the rows, a measurement of long ago, is gone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ GpuScanoutClient.h    |  6 ------
+ GpuScanoutPresenter.h | 28 +++++++++++++---------------
+ 2 files changed, 13 insertions(+), 21 deletions(-)
+
+diff --git a/GpuScanoutClient.h b/GpuScanoutClient.h
+index 16f786cb52bbab99a0dd926c082f5e6c2eb881c1..bfc991e11af085d3ad3ba04e6c4ea75f460821b1 100644
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -85,12 +85,6 @@ public:
+             return (unsigned)status == 0xe00002bdu /* kIOReturnNoMemory */;
+         }
+         const size_t page = (size_t)getpagesize();
+-        {   // measurement: the second half of the run copies half the rows
+-            static uint64_t first = 0;
+-            const uint64_t nowS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull;
+-            if (!first) first = nowS;
+-            (void)first; gpupresent::gHalfRows.store(false, std::memory_order_relaxed);
+-        }
+         note(0x6730);   // a frame was offered
+         const uint64_t offeredUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+         if (NBWaitInFlight) NBWaitInFlight(offeredUs);
+diff --git a/GpuScanoutPresenter.h b/GpuScanoutPresenter.h
+index 054897e1f4147004e8d9a8e2b851b1aee0b7efd1..50aecb6685983bdd471df993961ab9a9fad828f9 100644
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -14,7 +14,7 @@
+ #include <unistd.h>
+ #include <stdint.h>
+ #include <string.h>
+-#include <atomic>
++#include <time.h>
+ #include "../GopFramebuffer/NativeGOPWire.h"
+ #include "../GopFramebuffer/NativeHalfCodes.h"
+ #include "GpuScanoutScale.h"
+@@ -25,9 +25,6 @@ extern "C" id native_bridge_metal_library_with_air(const void *bytes, size_t len
+ 
+ namespace gpupresent {
+ 
+-// Measurement only: when set, the copy covers the upper half of the rows (the GPU cost of the copy is what is being measured).
+-inline std::atomic<bool> gHalfRows{false};
+-
+ struct Scanout {
+     void *base;       // writable mapping of the firmware framebuffer (page aligned)
+     size_t bytes;     // whole extent, a multiple of the page size
+@@ -64,10 +61,10 @@ public:
+         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
+         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
+             frame.stride < row || (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
+-        const uint32_t rows = gHalfRows.load(std::memory_order_relaxed) ? frame.height / 2 : frame.height;
++        const uint32_t rows = frame.height;
+         id<MTLBuffer> source = sourceFor(frame);
+         if (!source) return kNoResource;
+-        if (!(frame.stride & 3) && !(scanout_.stride & 3) && pipeline(opaque_, opaqueFailed_, @"scanout_opaque")) {
++        if (!(frame.stride & 3) && !(scanout_.stride & 3) && pipeline(opaque_, opaqueAgain_, @"scanout_opaque")) {
+             id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+             id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
+             if (!encoder) return kNoResource;
+@@ -113,7 +110,7 @@ public:
+             frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row || (frame.stride & 3) ||
+             (scanout_.stride & 3) || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
+         const bool encoded = frame.format == NGP_RGBA16F_ENCODED;
+-        if (!pipeline(convert_, convertFailed_, @"scanout_convert") || !table(encoded)) return kNoResource;
++        if (!pipeline(convert_, convertAgain_, @"scanout_convert") || !table(encoded)) return kNoResource;
+         id<MTLBuffer> source = sourceFor(frame);
+         if (!source) return kNoResource;
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+@@ -136,7 +133,7 @@ public:
+         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || (frame.bytes & (page - 1)) || (scanout_.stride & 3) ||
+             !scanout_scale::rowsFit(frame.width, frame.height, frame.stride, frame.bytes) ||
+             !scanout_scale::ratioFits(frame.width, scanout_.width) || !scanout_scale::ratioFits(frame.height, scanout_.height)) return kBadFrame;
+-        if (!pipeline(scale_, scaleFailed_, @"scanout_scale")) return kNoResource;
++        if (!pipeline(scale_, scaleAgain_, @"scanout_scale")) return kNoResource;
+         if (!taps_ || tapsWidth_ != frame.width || tapsHeight_ != frame.height) {
+             id<MTLBuffer> taps = [device_ newBufferWithLength:((size_t)scanout_.width + scanout_.height) * sizeof(scanout_scale::Taps)
+                                                       options:MTLResourceStorageModeShared];
+@@ -174,11 +171,13 @@ public:
+         gpuUs_ = (uint32_t)((commands.GPUEndTime - commands.GPUStartTime) * 1e6);
+         return kOk;
+     }
+-    // A kernel of the scanout library, made once; a failure is not retried (every later half-float frame then goes back to the display
+-    // driver's own path, every BGRA frame to the blit, a scaled one to the display driver as well).
+-    bool pipeline(__strong id<MTLComputePipelineState> &state, bool &failed, NSString *name) {
+-        if (state || failed) return state != nil;
+-        failed = true;
++    // A kernel of the scanout library, made once. After a failure it is tried again a second later (again: when); a half-float frame goes back to
++    // the display driver's own path until then, a BGRA frame to the blit, a scaled one to the display driver as well.
++    bool pipeline(__strong id<MTLComputePipelineState> &state, uint64_t &again, NSString *name) {
++        if (state) return true;
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (now < again) return false;
++        again = now + 1000000000ull;
+         if (!nmb_scanout_convert_air || !native_bridge_metal_library_with_air) return false;
+         size_t length = 0;
+         const void *air = nmb_scanout_convert_air(&length);
+@@ -187,7 +186,6 @@ public:
+         NSError *error = nil;
+         state = function ? [device_ newComputePipelineStateWithFunction:function error:&error] : nil;
+         if (state && state.maxTotalThreadsPerThreadgroup < 128) state = nil;
+-        failed = state == nil;
+         return state != nil;
+     }
+     // The 8-bit code of every 16-bit half pattern, as 32-bit words (65536 of them, 256 KiB).
+@@ -230,7 +228,7 @@ private:
+     id<MTLCommandQueue> queue_;
+     id<MTLBuffer> target_;
+     id<MTLComputePipelineState> convert_ = nil, opaque_ = nil, scale_ = nil;
+-    bool convertFailed_ = false, opaqueFailed_ = false, scaleFailed_ = false;
++    uint64_t convertAgain_ = 0, opaqueAgain_ = 0, scaleAgain_ = 0;
+     id<MTLBuffer> taps_ = nil;
+     uint32_t tapsWidth_ = 0, tapsHeight_ = 0, gpuUs_ = 0;
+     id<MTLBuffer> tables_[2] = {nil, nil};

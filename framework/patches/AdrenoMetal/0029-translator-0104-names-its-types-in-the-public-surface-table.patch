@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:40:30 +0800
+Subject: [PATCH] translator: 0104 names its types in the public surface table,
+ and leaves another test alone
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...0104-translator-stitchable-signature.patch | 45 ++++++-------------
+ 1 file changed, 13 insertions(+), 32 deletions(-)
+
+diff --git a/bridge/patches/0104-translator-stitchable-signature.patch b/bridge/patches/0104-translator-stitchable-signature.patch
+index 691527b22efb3d0942437b24df9202fbda8f9908..553cc551a8869a6316dda3d4b294567bed18e032 100644
+--- a/bridge/patches/0104-translator-stitchable-signature.patch
++++ b/bridge/patches/0104-translator-stitchable-signature.patch
+@@ -347,38 +347,6 @@ index 4df2264..4ef5af3 100644
+  
+  use std::collections::{BTreeMap, BTreeSet};
+  
+-diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
+-index 0045480..fba7dc5 100644
+---- a/crates/metal2vulkan/src/tests/engine_identity.rs
+-+++ b/crates/metal2vulkan/src/tests/engine_identity.rs
+-@@ -2928,13 +2928,23 @@ fn tail_test_uses(stem: &str, fragment: bool, reads: u32) -> Option<(usize, usiz
+- fn the_floor_s_tail_returns_at_entry_without_per_field_selects() {
+-     for (fragment, expected_pushed) in [(true, 3usize), (false, 4usize)] {
+-         for stem in PROFILES.iter().copied().chain(["runtime-floor"]) {
+--            let Some((pushed, selects, branches, returns)) = tail_test_uses(stem, fragment, 3) else {
+-+            let Some((pushed, selects, branches, returns)) = tail_test_uses(stem, fragment, 3)
+-+            else {
+-                 return;
+-             };
+-             assert_eq!(pushed, expected_pushed, "{stem} fragment={fragment}");
+--            assert_eq!(selects, 0, "{stem} fragment={fragment}: a select on the tail");
+--            assert_eq!(branches, 1, "{stem} fragment={fragment}: the branch on the tail");
+--            assert_eq!(returns, 2, "{stem} fragment={fragment}: the module's returns");
+-+            assert_eq!(
+-+                selects, 0,
+-+                "{stem} fragment={fragment}: a select on the tail"
+-+            );
+-+            assert_eq!(
+-+                branches, 1,
+-+                "{stem} fragment={fragment}: the branch on the tail"
+-+            );
+-+            assert_eq!(
+-+                returns, 2,
+-+                "{stem} fragment={fragment}: the module's returns"
+-+            );
+-         }
+-     }
+- }
+ diff --git a/crates/metal2vulkan/src/tests/engine_stitched.rs b/crates/metal2vulkan/src/tests/engine_stitched.rs
+ index 6ba8886..8927031 100644
+ --- a/crates/metal2vulkan/src/tests/engine_stitched.rs
+@@ -507,3 +475,16 @@ index 6ba8886..8927031 100644
+ +    let plain = air.function("plain").expect("function");
+ +    assert_eq!(plain.stitchable_signature(&budget), Ok(None));
+ +}
++diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
++index 544a91a..7c55c6e 100644
++--- a/crates/metal2vulkan/tests/api_surface.rs
+++++ b/crates/metal2vulkan/tests/api_surface.rs
++@@ -290,6 +290,8 @@ surface! {
++         enum SlotWriteGap N;
++         enum SlotWritability N;
++         struct SlotWrites N;
+++        struct StitchableSignature N;
+++        struct StitchedValue N;
++         struct StructMember N;
++         struct StructType N;
++         struct TextureBinding N;

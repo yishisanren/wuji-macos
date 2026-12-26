@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 09:55:50 +0800
+Subject: [PATCH] WindowServer waits half a second at most for a capture
+
+And only one the GPU completed counts as drawn: a wait that ends without an
+error says no more than that the command buffer has ended.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 12 ++++++++++--
+ bridge/m48_wave1_host.mm     | 19 ++++++++++++-------
+ 2 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 95b8cf3d59740313366a63df28d26a2634776d2d..73a765fd1edcc7e45ee099297fdc5876903264c7 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5231,7 +5231,8 @@ static char kUserDictionaryKey;
+ #endif
+ // SkyLight ends a flush with this, and gives a picture it took to its reader right away: such a one is drawn when this returns, everything
+ // else only on its way. Asked before the commit, for a completed command buffer has let go of its surfaces; and the GPU alone is waited
+-// for, as completion handlers can need the calling thread.
++// for, as completion handlers can need the calling thread. Never longer than half a second: a picture that is late or that the GPU refused
++// is a failed one, not a stopped render server.
+ - (BOOL)commitAndWaitUntilSubmitted {
+  BOOL capture=NO;
+ #if TARGET_OS_OSX
+@@ -5239,7 +5240,14 @@ static char kUserDictionaryKey;
+ #endif
+  [(id<MTLCommandBuffer>)self commit];
+  [self waitUntilScheduled];
+- if(capture && !self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0)return NO;
++ if(capture && !self.failedLocally) {
++  const int waited=nmb_command_buffer_wait(_handle,500);
++  const uint64_t status=nmb_command_buffer_status(_handle);
++  if(waited!=0 || status!=MTLCommandBufferStatusCompleted) {
++   NBLOG(@"native-metal: capture not drawn (wait %d, status %llu)",waited,(unsigned long long)status);
++   return NO;
++  }
++ }
+  return !self.failedLocally;
+ }
+ - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
+diff --git a/bridge/m48_wave1_host.mm b/bridge/m48_wave1_host.mm
+index 8988f9f5cb02dec03dcfe1141ed0891ee4f9648c..b7290a3f57bcf32f55ce64f4d63c28e139ffd2a6 100644
+--- a/bridge/m48_wave1_host.mm
++++ b/bridge/m48_wave1_host.mm
+@@ -46,6 +46,8 @@ static std::atomic<uint32_t> gBlitEncoders{0};
+ static std::atomic<uint32_t> gBlitCopies{0};
+ static std::atomic<uint32_t> gWaitCalls{0};
+ static std::atomic<int> gWaitResult{0};
++static std::atomic<uint64_t> gWaitMs{0};
++static thread_local uint64_t tStatus = 0;   // what this thread reads as every command buffer's status; 0: its own
+ static std::atomic<uint32_t> gWaitScheduledCalls{0};
+ static std::atomic<uint32_t> gPassResolveTexNonNull{0};
+ static std::atomic<uint32_t> gMissingCalls{0};
+@@ -115,7 +117,7 @@ uint64_t nmb_purge_age_ms(void) { return 5000; }
+ bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
+ bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
+ bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { gWaitScheduledCalls.fetch_add(1); return true; }
+-int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return gWaitResult.load(); }
++int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t ms) { gWaitCalls.fetch_add(1); gWaitMs.store(ms); return gWaitResult.load(); }
+ bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *cb) {
+     if (cb) const_cast<NmbCommandBuffer *>(cb)->native_pres = true;
+     return true;
+@@ -194,7 +196,7 @@ bool nmb_command_buffer_commit(NmbCommandBuffer *cb) {
+     }
+     return true;
+ }
+-uint64_t nmb_command_buffer_status(const NmbCommandBuffer *cb) { return cb ? cb->status : MTLCommandBufferStatusError; }
++uint64_t nmb_command_buffer_status(const NmbCommandBuffer *cb) { return tStatus ? tStatus : cb ? cb->status : MTLCommandBufferStatusError; }
+ size_t nmb_command_buffer_error(const NmbCommandBuffer *, char *out, size_t size) { if (out && size) strlcpy(out, gLastErr, size); return strlen(gLastErr); }
+ uint64_t nmb_command_buffer_metal_error_code(const NmbCommandBuffer *) { return 0; }
+ double nmb_command_buffer_gpu_time(const NmbCommandBuffer *, bool) { return 0.0; }
+@@ -621,9 +623,10 @@ int main() {
+             [cb waitUntilCompleted];
+ 
+             // commitAndWaitUntilSubmitted: in WindowServer only a picture SkyLight took for a client is waited for, by the name it has at that
+-            // moment (one surface plays every part), and a failed wait is a failed submission.
+-            const struct { NSString *name; bool capture; int wait; } pictures[] = {
+-                {@"SL.612:CaptureSurface", true, 0}, {@"SL.612:CaptureSurface", true, -1}, {@"SL.612:Framebuffer", false, 0},
++            // moment (one surface plays every part), for half a second at most; a wait that fails or ends late, or a GPU error, is a failed submission.
++            const struct { NSString *name; bool capture; int wait; bool error = false; } pictures[] = {
++                {@"SL.612:CaptureSurface", true, 0}, {@"SL.612:CaptureSurface", true, -1}, {@"SL.612:CaptureSurface", true, 1},
++                {@"SL.612:CaptureSurface", true, 0, true}, {@"SL.612:Framebuffer", false, 0},
+                 {@"SL.612:CaptureSurface2", false, 0}, {@"CA:CaptureSurface", false, 0}, {@"CaptureSurface", false, 0}, {nil, false, 0},
+             };
+             for (const auto &p : pictures) {
+@@ -632,11 +635,13 @@ int main() {
+                 id<MTLCommandBuffer> flush = [q commandBuffer];
+                 [[flush renderCommandEncoderWithDescriptor:rp] endEncoding];
+                 gWaitCalls.store(0); gWaitScheduledCalls.store(0); gWaitResult.store(p.wait);
++                tStatus = p.error ? MTLCommandBufferStatusError : p.wait > 0 ? MTLCommandBufferStatusScheduled : MTLCommandBufferStatusCompleted;
+                 const BOOL ok = [(id<SubmitAndWait>)flush commitAndWaitUntilSubmitted];
+-                gWaitResult.store(0);
+-                CHECK(ok == !(isWS && waitSurf && p.wait), "commitAndWaitUntilSubmitted says whether the capture was drawn");
++                gWaitResult.store(0); tStatus = 0;
++                CHECK(ok == !(isWS && waitSurf && (p.wait || p.error)), "commitAndWaitUntilSubmitted says whether the capture was drawn");
+                 CHECK(gWaitScheduledCalls.load() == 1, "commitAndWaitUntilSubmitted waits for scheduling once");
+                 CHECK(gWaitCalls.load() == (waitSurf && (!isWS || p.capture) ? 1u : 0u), "commitAndWaitUntilSubmitted waits for the GPU for a capture only");
++                if (isWS && waitSurf && p.capture) CHECK(gWaitMs.load() == 500, "commitAndWaitUntilSubmitted waits half a second at most");
+                 [flush waitUntilCompleted];
+             }
+             CFRelease(surf);

@@ -1,0 +1,67 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+index 4b1e7375a12442feec572c513dcd9e72a8902b2b..8fdc208bc6231696e49d18354c2987871a5f0aa7 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -90,6 +90,7 @@ RunXnu (
+   Request.Kexts          = Kexts;
+   Request.KextCount      = KextCount;
+   UniXNULog ("xnu: handing off %u staged kext(s) to loader", (UINT32)KextCount);
++  Entry->Started = TRUE;
+   Status = Loader->Boot (Loader, &Request);
+   UniXNUFreeKexts (Kexts, KextCount);
+   return Status;
+@@ -199,6 +200,7 @@ UniXNUBootEntry (
+   UniXNULog ("boot: starting %s", Entry->Path);
+   ExitData     = NULL;
+   ExitDataSize = 0;
++  Entry->Started = TRUE;
+   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
+   UniXNULog ("boot: %s returned %r", Entry->Path, Status);
+   if (ExitData != NULL) {
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220e237aa2b2388f06d242b257c7615b3f13..ae1c43909931d0056b0cea728b2f37fa1393c670 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -227,6 +227,7 @@ typedef struct {
+   UNIXNU_KEXT          *Kexts;
+   UINTN            KextCount;
+   BOOLEAN          KextConfigError;
++  BOOLEAN          Started;     ///< Its loader or image has run: the screen is the payload's.
+ } UNIXNU_ENTRY;
+ 
+ typedef enum {
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57ae8912b042baadcf499b0933b8fe88904f..c3a926661c131af526e785fc09b5b465f4c175c3 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -9,6 +9,13 @@
+ 
+ #include <Protocol/SerialIo.h>
+ 
++//
++// 0: a payload that did not start leads back to the menu.
++//
++#ifndef UNIXNU_FAILURE_RESET_SECONDS
++#define UNIXNU_FAILURE_RESET_SECONDS  0
++#endif
++
+ STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
+ 
+ VOID
+@@ -165,6 +172,16 @@ UniXNURun (
+     //
+     UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
+     UniXNULog ("menu: entry %u returned %r", (UINT32)Index, Status);
++    //
++    // Where nobody can use a menu, the firmware's build asks for a reset. All
++    // that the entry took is released, and its reason is still on the screen.
++    //
++    if ((UNIXNU_FAILURE_RESET_SECONDS != 0) && EFI_ERROR (Status) && (Entry->Type != UniXNUEntryAction)) {
++      DEBUG ((DEBUG_ERROR, "%a'%s' was not started: %r. Cold reset after %u s.\n", BootCopy.Started ? "" : "\f\n\n\n", Entry->Title, Status, UNIXNU_FAILURE_RESET_SECONDS));
++      gBS->Stall ((UINTN)UNIXNU_FAILURE_RESET_SECONDS * 1000000);
++      gRT->ResetSystem (EfiResetCold, Status, 0, NULL);
++    }
++
+     gBS->SetWatchdogTimer (0, 0, 0, NULL);
+     Countdown = FALSE;
+   }

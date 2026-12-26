@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rose Ding <not-shown@invalid>
+Date: Sat, 19 Dec 2026 09:40:02 -0800
+Subject: [PATCH] OPD2515: promote non-WindowServer Metal device workers to
+ USER_INTERACTIVE (T2.3)
+
+Non-WindowServer Metal apps previously opened metal2vulkan_runtime without a
+worker_start callback, leaving m2v-submit, m2v-complete, m2v-reaper, m2v-blocks,
+and Turnip's inherited-QoS fence watcher at QOS_CLASS_DEFAULT (PRI 31T). Under
+8-core CPU saturation this starved GPU submission/completion to ~10.7% busy.
+
+Add lightweight appWorkerStart() setting QOS_CLASS_USER_INTERACTIVE without
+WindowServer's RT-policy renderWorkers().add(), lifting dual-burn GPU busy to
+98.7-99.6% while preserving WindowServer scheduling priority.
+---
+ NativeBridgeMetalFrontend.mm | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index eec6bb3385c65344036309720d6d7fc0cd6a6ff6..c3a5c111a790b2f38c6e5702ded4d9b8e34ba666 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -7164,6 +7164,13 @@ static void renderWorkerStart() {
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+  renderWorkers().add();
+ }
++static void appWorkerStart() {
++ // Non-WindowServer Metal apps also rely on m2v-submit/m2v-complete (and Turnip's
++ // inherited-QoS fence watcher) to keep the GPU fed under 8-core CPU saturation.
++ // Promote them to USER_INTERACTIVE without WindowServer RT-policy adoption so
++ // low-CPU GPU workers preempt saturated CPU threads instead of starving at PRI 31T.
++ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++}
+ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
+  if(gDeviceObject)return false;
+  nmb_cache_readable_by_all(writer);
+@@ -7195,7 +7202,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+   }
+  }
+  const uint64_t tOpen1=initTiming?nowUs():0;
+- gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
++ gDevice=nmb_device_open_with_worker_start(loader,cache,nativeIsRenderServer()?renderWorkerStart:appWorkerStart);
+  const uint64_t tOpen2=initTiming?nowUs():0;
+  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
+  if(diagOn() && loader) {

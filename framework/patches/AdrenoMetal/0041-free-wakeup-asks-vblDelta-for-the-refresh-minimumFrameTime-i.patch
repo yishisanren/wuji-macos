@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Fri, 25 Dec 2026 14:09:06 +0800
+Subject: [PATCH] free wakeup asks vblDelta for the refresh: minimumFrameTime
+ is 0 without a variable rate
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeAdrenoMetalPlugin.mm | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index d261959dee096e781f06211c78675921fa2b5ceb..c45fa1a607502286334fab53a038a9da9315a7c8 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -991,8 +991,8 @@ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
+ // not at a VBL. SkyLight adds its updater delay (0.5 ms) and updates at once only when the last update is more than 1.25 frames before
+ // the answer, so before the due time the answer is the due time less that delay, after it the least time 1.25 frames past the last
+ // start. Without an update in the last second the grid's answer stands. The refresh is the display's own at that moment
+-// (-minimumFrameTime, which nextWakeupTime itself adds to the last VBL), so it follows the rate chosen in System Settings; vsync='s
+-// (120 by default) stands in for an answer that cannot be one.
++// (-vblDelta, host ticks; -minimumFrameTime is 0 on a display without a variable rate), so it follows the rate chosen in System
++// Settings; vsync='s (120 by default) stands in for an answer that cannot be one.
+ // DroidVM: a heavy window drag from 60 to 96 frames a second.
+ static std::atomic<uint64_t> gUpdateBegan{0}, gLastAsk{0};
+ static double hostSeconds(uint64_t t) {
+@@ -1018,14 +1018,14 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+     const double fixed = 1.0 / hz;
+     Class display = objc_getClass("CAWindowServerDisplay");
+     static SEL wakeSel = sel_registerName("nextWakeupTime"), beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"),
+-               frameSel = sel_registerName("minimumFrameTime");
++               frameSel = sel_registerName("vblDelta");
+     Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
+     Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
+     Method frame = display ? class_getInstanceMethod(display, frameSel) : nullptr;
+     if (!wake || !begin || !frame || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4 ||
+         method_getTypeEncoding(frame)[0] != 'Q') {
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: CAWindowServerDisplay lacks %{public}s",
+-               !wake ? "nextWakeupTime" : !begin ? "beginExternalUpdate:usingSoftwareRenderer:" : "minimumFrameTime, or one of the three has changed");
++               !wake ? "nextWakeupTime" : !begin ? "beginExternalUpdate:usingSoftwareRenderer:" : "vblDelta, or one of the three has changed");
+         return;
+     }
+     static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+@@ -1048,7 +1048,8 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+         static std::atomic<unsigned> told{0}, lines{0};       // the first 16 changes go to the log
+         const unsigned us = (unsigned)(refresh * 1e6);
+         if (told.exchange(us, std::memory_order_relaxed) != us && lines.fetch_add(1, std::memory_order_relaxed) < 16)
+-            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: a refresh is %.2f ms%{public}s", refresh * 1e3, refresh == own ? "" : " (vsync=)");
++            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: a refresh is %.2f ms%{public}s, vblDelta says %.2f", refresh * 1e3,
++                   refresh == own ? "" : " (vsync=)", own * 1e3);
+         const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
+         if (now < due) return due < grid ? due : grid;
+         return now > ahead ? now : ahead;

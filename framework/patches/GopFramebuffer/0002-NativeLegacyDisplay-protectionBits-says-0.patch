@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 08:33:42 +0800
+Subject: [PATCH] NativeLegacyDisplay: protectionBits says 0
+
+The family's own answer is 7: WindowServer then asks for protected surfaces
+when guarded video plays, gets none and aborts. Only with a class fixture
+that has the slot (macOS 26C5035r: 367).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 6f43eee08d2fc3097e2b6f344eed802169797e2a..c221bdeaa6ed9112680d6653ec0e251546b2031f 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1528,6 +1528,11 @@ public:
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
++#if defined(NATIVE_LEGACY_PROTECTION_BITS)
++    // The family's own answer (7) offers WindowServer protected surfaces for guarded video. Nothing here can show one, and
++    // WindowServer aborts on it: say that there are none.
++    uint64_t protectionBits() override {return 0;}
++#endif
+     // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
+     // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
+     // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.

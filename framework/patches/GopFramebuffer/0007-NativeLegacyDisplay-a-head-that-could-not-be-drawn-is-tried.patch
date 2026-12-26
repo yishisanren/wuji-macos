@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 12:50:35 +0800
+Subject: [PATCH] NativeLegacyDisplay: a head that could not be drawn is tried
+ once more, not for half a second
+
+It was tried eight times with doubling waits and then handed back unseen. The family took a frame handed back that way for the one on show and gave
+the memory of the one before it to the client while the panel still showed it, and the count went with the place in the queue, so that others coming in
+before the head cost it its tries. None of a head's maps has ever failed on the tablet: one more try after 4 ms is enough, and after that it waits for the
+next submission, as before 4b5deef.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 25 ++++++++-----------------
+ 1 file changed, 8 insertions(+), 17 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index fc24ac260347fd4abd6069b50a678a9b4990a70e..186eea6ec3353af6642dc3e487f22cb70c931d40 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -459,7 +459,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     bool transferred=false;
+     // The first eight requests of the family's queue, in its order (track()). A client may submit swap N+1 while swap N is still on the GPU
+     // (int-131: one remembered pointer lost swap 2, which then never retired and left every wait on it busy), so more than one can be waiting.
+-    struct Tracked {const OriginalLegacySwapRequest *request;uint32_t id;uint64_t us,mach,trace;unsigned tries;bool retrying;};   // seen first at (us, mach_absolute_time()); retryHead()
++    struct Tracked {const OriginalLegacySwapRequest *request;uint32_t id;uint64_t us,mach,trace;bool retried;};   // seen first at (us, mach_absolute_time()); retryHead()
+     Tracked tracked[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
+     uint64_t traceNextRequest=0;
+     Tracked *trackedAs(const OriginalLegacySwapRequest *request) {
+@@ -490,7 +490,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             if(!r)continue;
+             const uint32_t id=swapID(r);
+             for(const Tracked &t:old)if(t.request==r && t.id==id)tracked[i]=t;
+-            if(!tracked[i].request){tracked[i]={r,id,nowUs(),mach_absolute_time(),++traceNextRequest,0,false};arrived|=1u<<i;}
++            if(!tracked[i].request){tracked[i]={r,id,nowUs(),mach_absolute_time(),++traceNextRequest,false};arrived|=1u<<i;}
+             r=queuedAfter(r);
+         }
+         for(unsigned i=0;i<8;++i)if(arrived>>i&1)noteArrival(tracked[i].request);
+@@ -1593,26 +1593,17 @@ public:
+         kicking=false;
+         retryHead();
+     }
+-    // The head is waiting and nothing is under way that ends in a kick: it could not be drawn this time (the scanout, its memory or the copy was
+-    // refused), or the family did not take it back. Without a kick of its own it waited for the next submission, which a still screen
+-    // does not make. It is tried again after 4, 8 ... 256 ms, half a second in all, and then handed back unseen, for those behind it.
+-    static constexpr unsigned kRetries=7;
++    // The head is waiting and nothing is under way that ends in a kick: it could not be drawn (the scanout, its memory or the copy was
++    // refused), or the family did not take it back. It is tried once more, 4 ms later: a still screen makes no submission that would do it.
++    // After that it waits for the next one, as it always has. Never handed back undrawn: the family would take it for the frame on show.
+     IOTimerEventSource *retryTimer;   // no initializer: IOKit objects are zero-allocated
+     void retryHead() {
+         Tracked *t=trackedAs(pendingSwapRequest());
+-        if(!t || t->retrying || transferred || timedKickDeferred || snapshotPin.kickDeferred || !retryTimer || !ready())return;
+-        if(t->tries<kRetries)++t->tries;
+-        else {
+-            const uint32_t id=t->id;
+-            transferred=true;   // no other one starts while the family completes this one
+-            const bool gone=retireSwap(t->request,false);
+-            transferred=false;
+-            if(gone){IOLog("NativeLegacyDisplay: swap %u could not be shown for half a second, handed back unseen\n",id);kickSwapQueue();return;}
+-        }
+-        t->retrying=true;retryTimer->setTimeoutUS(2000u<<t->tries);
++        if(!t || t->retried || transferred || timedKickDeferred || snapshotPin.kickDeferred || !retryTimer || !ready())return;
++        t->retried=true;retryTimer->setTimeoutUS(4000);
+     }
+     static void retryFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->retryTick();}
+-    void retryTick() {for(Tracked &t:tracked)t.retrying=false;kickSwapQueue();}
++    void retryTick() {kickSwapQueue();}
+     bool ready() const {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         return enabled==1 && logicalPM && bootMapping && primary;

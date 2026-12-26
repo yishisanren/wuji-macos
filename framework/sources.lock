@@ -1,0 +1,12 @@
+# What the build starts from, all public. fetch-sources.sh reads this file. Everything these repositories need themselves is pinned by them:
+# UniXNU by its submodules, the driver repository by its feeds.toml and unixnu.lock ("unixnu fetch").
+# directory below build/src	address	commit	patches of ours, in this order
+UniXNU-wuji	https://github.com/yishisanren/wuji.git	bff3a596aadf0f065507021f36896c3f7a6b4e91	
+UniXNU	https://github.com/UniXNU/UniXNU.git	46e733132a52b16fb92f12802cfbe244814e6f2b	UniXNU/*.patch
+UniXNU/drivers/DarwinBoot	submodule	59fcf5d493a579d1a8a81b758a06686ff23f3910	DarwinBoot/*.patch
+UniXNU/kits/XnuPrelink	submodule	cece654a0d2eb258acd6ec0d221ff0ccf7a47b64	XnuPrelink/*.patch
+GopFramebuffer	https://github.com/UniXNU/GopFramebuffer.git	f39d82b40cab5a77c9f54c78585e58a6b46dc28e	GopFramebuffer/*.patch
+uefi-wuji	https://github.com/ixame/wuji.git	acca9386f8ca6a9c3e485483a154439b5398ba30	uefi-wuji/*.patch
+UniXNU-adreno	https://github.com/UniXNU/UniXNU.git	46e733132a52b16fb92f12802cfbe244814e6f2b	UniXNU/000[12]-*.patch UniXNU-adreno/*.patch UniXNU/0007-*.patch
+UniXNU-adreno/drivers/AdrenoMetal	submodule	bfb49d4e7230e03898a51dea0d51c2ba79e69645	AdrenoMetal/*.patch
+UniXNU-wuji/package/qcom_iris	https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git	c009c93624677122b941f0e0e02bea87ed25acc5:board/opd2515/package/qcom_iris	qcom_iris/wuji.patch

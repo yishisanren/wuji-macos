@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:08:18 +0800
+Subject: [PATCH] translator: 0104 copies no type name before the meter has it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...0104-translator-stitchable-signature.patch | 57 ++++++++++++++-----
+ 1 file changed, 42 insertions(+), 15 deletions(-)
+
+diff --git a/bridge/patches/0104-translator-stitchable-signature.patch b/bridge/patches/0104-translator-stitchable-signature.patch
+index 553cc551a8869a6316dda3d4b294567bed18e032..fcd45a77e5671659ac80d6bf3e274b09cb1c170b 100644
+--- a/bridge/patches/0104-translator-stitchable-signature.patch
++++ b/bridge/patches/0104-translator-stitchable-signature.patch
+@@ -52,10 +52,10 @@ index 02b261e..12845fe 100644
+  /// `null` operand). Their roles are not established; they are recorded, not interpreted.
+  #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+-index af47cf5..3a76d30 100644
++index af47cf5..ec72014 100644
+ --- a/crates/metal2vulkan-air/src/abi/tests.rs
+ +++ b/crates/metal2vulkan-air/src/abi/tests.rs
+-@@ -3631,6 +3631,12 @@ fn visible_functions_decode() {
++@@ -3631,8 +3631,36 @@ fn visible_functions_decode() {
+      assert_eq!(stitching.arguments.len(), 2);
+      assert_eq!(stitching.arguments[0].name, Some(DiagName::new("x")));
+      assert_eq!(stitching.arguments[1].name, None);
+@@ -67,8 +67,32 @@ index af47cf5..3a76d30 100644
+ +    assert!(stitching.arguments.iter().all(|a| a.msl_type == float));
+      assert!(abi.entries.is_empty());
+  
+++    // A vector is its element's name and its count; an element longer than any scalar's name
+++    // names nothing.
+++    for (element, name) in [
+++        ("air.half_type", "half4"),
+++        ("air.seventeen_letters_type", ""),
+++    ] {
+++        let abi = visible_module(|b, f, h| {
+++            let outputs = visible_output(b);
+++            let inputs = visible_inputs(b);
+++            let element = node(b, &[S(element), I(2), I(2), Z]);
+++            let vector = node(b, &[S("air.vector_type"), I(8), I(8), Z, N(element), I(4)]);
+++            let [x, y, z] = h.map(F);
+++            let ty = node(b, &[S("air.stitching_type"), N(vector), x, y, z, Z]);
+++            let info = node(b, &[S("air.stitching_info"), N(ty)]);
+++            vec![node(b, &[F(f), N(outputs), N(inputs), N(info)])]
+++        })
+++        .unwrap();
+++        let stitching = abi.visible_functions[0].stitching.as_ref().unwrap();
+++        let ty = stitching.result_type.as_ref().unwrap();
+++        assert_eq!(ty.name, DiagName::new(name));
+++    }
+++
+      // A plain `[[visible]]` function carries no stitching info; a `void` stitchable function
+-@@ -3653,6 +3659,7 @@ fn visible_functions_decode() {
++     // has a `null` result.
++     let abi = visible_module(|b, f, _| {
++@@ -3653,6 +3681,7 @@ fn visible_functions_decode() {
+          abi.visible_functions[0].stitching,
+          Some(Stitching {
+              result: None,
+@@ -77,10 +101,10 @@ index af47cf5..3a76d30 100644
+          })
+      );
+ diff --git a/crates/metal2vulkan-air/src/abi/visible.rs b/crates/metal2vulkan-air/src/abi/visible.rs
+-index c809c48..0b9ca44 100644
++index c809c48..4d83a7b 100644
+ --- a/crates/metal2vulkan-air/src/abi/visible.rs
+ +++ b/crates/metal2vulkan-air/src/abi/visible.rs
+-@@ -14,14 +14,15 @@
++@@ -14,14 +14,17 @@
+  //!
+  //! The recursive MSL type descriptor of a stitching type is only required to be a node: it
+  //! describes the value for a stitching graph, which no translation reads (the helper functions
+@@ -89,6 +113,8 @@ index c809c48..0b9ca44 100644
+ +//! are ordinary functions of the module). What it names is kept for the function's reflection
+ +//! ([`StitchedType`]), and a descriptor of another shape names nothing. Everything else is
+ +//! strict: an unknown key, a missing operand, or a repeated attribute is an [`AbiError`].
+++
+++use std::borrow::Cow;
+  
+  use super::keys::Key;
+ -use super::md::{kept_diag, node_ops, saw_str, Ops, Site, Tok};
+@@ -101,7 +127,7 @@ index c809c48..0b9ca44 100644
+  };
+  use crate::budget::Meter;
+  use crate::error::Error;
+-@@ -144,9 +145,12 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
++@@ -144,9 +147,12 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
+      let key = Some(STITCHING_INFO);
+      let mut n = Ops::node(m, id, site.clone())?;
+      tag(&mut n, STITCHING_INFO)?;
+@@ -117,7 +143,7 @@ index c809c48..0b9ca44 100644
+          _ => return Err(site.err(AbiError::BadValue, key)),
+      };
+      let mut arguments = Vec::new();
+-@@ -156,25 +160,33 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
++@@ -156,25 +162,33 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
+          let arg_key = Some(STITCHING_ARGUMENT);
+          let mut a = Ops::node(m, n.child(key)?, site.clone())?;
+          tag(&mut a, STITCHING_ARGUMENT)?;
+@@ -157,7 +183,7 @@ index c809c48..0b9ca44 100644
+      let mut helpers = [None; 4];
+      for helper in &mut helpers {
+          *helper = match n.next(key)? {
+-@@ -184,7 +196,50 @@ fn stitching_type(m: &Module, id: MdId, site: &Site) -> Result<StitchingType, Er
++@@ -184,7 +198,51 @@ fn stitching_type(m: &Module, id: MdId, site: &Site) -> Result<StitchingType, Er
+          };
+      }
+      n.finish()?;
+@@ -175,32 +201,33 @@ index c809c48..0b9ca44 100644
+ +        Some(Tok::Str(s)) => s.strip_prefix(b"air.")?.strip_suffix(b"_type"),
+ +        _ => None,
+ +    };
+-+    // The element's scalar, then each count: `float`, 4, 4 is `float4x4`.
+++    // The element's scalar, then each count: `float`, 4, 4 is `float4x4`. No scalar's name is as
+++    // long as 16 bytes, so nothing big is copied before the meter sees it.
+ +    let shaped = |counts: &[usize]| {
+ +        let Some(Tok::Node(element)) = operand(id, 4) else {
+ +            return None;
+ +        };
+-+        let mut name = String::from_utf8_lossy(kind(element)?).into_owned();
+++        let mut name = kind(element).filter(|scalar| scalar.len() <= 16)?.to_vec();
+ +        for (i, &at) in counts.iter().enumerate() {
+ +            let Some(Tok::Int { value, .. }) = operand(id, at) else {
+ +                return None;
+ +            };
+ +            if i > 0 {
+-+                name.push('x');
+++                name.push(b'x');
+ +            }
+-+            name.push_str(&value.to_string());
+++            name.extend(value.to_string().bytes());
+ +        }
+-+        Some(name.into_bytes())
+++        Some(Cow::Owned(name))
+ +    };
+ +    let is_struct = kind(id) == Some(b"struct".as_slice());
+ +    let name = match kind(id) {
+ +        Some(b"struct") => match operand(id, 4) {
+-+            Some(Tok::Str(s)) => Some(s.to_vec()),
+++            Some(Tok::Str(s)) => Some(Cow::Borrowed(s)),
+ +            _ => None,
+ +        },
+ +        Some(b"vector") => shaped(&[5]),
+ +        Some(b"matrix") => shaped(&[5, 6]),
+-+        other => other.map(<[u8]>::to_vec),
+++        other => other.map(Cow::Borrowed),
+ +    };
+ +    Ok(StitchedType {
+ +        name: kept_diag(&name.unwrap_or_default(), meter)?,

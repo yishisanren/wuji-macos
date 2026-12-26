@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 14:36:27 +0800
+Subject: [PATCH] Test: frames that were given up or lost, through the driver,
+ the presenter and the machine's sleep
+
+check-given-up.py joins the three as they stand in the source with a client that can be late at every step, and asks which pixels stay. The trace of
+check-dropped-swap.py says how often a lost frame was drawn again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Test/check-dropped-swap.py |  40 +++++---
+ Test/check-fence-wait.py   |  12 +++
+ Test/check-given-up.py     | 205 +++++++++++++++++++++++++++++++++++++
+ Test/check-gpu-handoff.py  |  14 ++-
+ Test/check-scaled-swap.py  |   5 +-
+ 5 files changed, 258 insertions(+), 18 deletions(-)
+ create mode 100644 Test/check-given-up.py
+
+diff --git a/Test/check-dropped-swap.py b/Test/check-dropped-swap.py
+index 567a0ca0becbba91f4ebf704af9b0a60f91a2872..27a2c8a62a960de9e73518aed578020576e38692 100644
+--- a/Test/check-dropped-swap.py
++++ b/Test/check-dropped-swap.py
+@@ -9,7 +9,8 @@ usage: [BOARD=PACKAGE] check-dropped-swap.py [SOURCE [trace]]
+ With BOARD, UniXNU's package directory, the panel's standby is the real one (WujiDisplayStandby.cpp, LegacyDisplayProbe.cpp; its thread is a model
+ around the real plan), and more is asked of it.
+ With trace, only games in which the family takes nothing away: one line for each, the sum of every call the driver made, in order, with its
+-arguments and time; what validateSwap() reports for the statistics; how many frames are done; and what the standby was told and when, off + and on -.
++arguments and time; what validateSwap() reports for the statistics; how many frames are done; what the standby was told and when, off + and on -; and
++how often the last frame was drawn again after the GPU had lost it (with NOFAIL it loses none).
+ Two sources that print the same lines do the same on the normal path."""
+ from pathlib import Path
+ import os, re, subprocess, sys, tempfile
+@@ -96,6 +97,7 @@ struct IOMemoryMap : OSObject {
+ };
+ static unsigned gFails, gFailing, gMaps;         // the next so many maps fail; every so-manieth place that can fail does; maps asked for
+ static uint32_t any(uint32_t n);
++static void run(uint64_t ns); static void IOSleep(unsigned ms) { run(ms * 1000000ull); }
+ static std::function<void()> gReading;           // while the screenshot is copied, outside the work loop
+ struct IOMemoryDescriptor : OSObject {
+     std::vector<uint8_t> bytes; IOMemoryMap view; int wired = 0; uint64_t pa = 0;
+@@ -106,7 +108,7 @@ struct IOMemoryDescriptor : OSObject {
+     uint64_t readBytes(uint64_t at, void *to, uint64_t n) { if (gReading) gReading(); if (at + n > bytes.size()) return 0; memcpy(to, bytes.data() + at, n); return n; }
+     IOMemoryMap *map(IOOptionBits) { ++gMaps; if (gFails) { --gFails; return nullptr; } if (gFailing && !any(gFailing)) return nullptr; view.bytes = &bytes; ++view.refs; return &view; }
+ };
+-struct Surface : OSObject { IOMemoryDescriptor memory; uint64_t w, h, stride; };
++struct Surface : OSObject { IOMemoryDescriptor memory; uint64_t w, h, stride; uint32_t format; };
+ static std::function<void()> gBeforeGate, gAfterGate;   // what somebody else does with the gate just before the next one gets it, and just after
+ struct IOWorkLoop { typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *); void removeEventSource(void *) {} IOReturn runAction(Action a, void *o, void *p = nullptr) { if (auto f = std::exchange(gBeforeGate, nullptr)) f(); const IOReturn e = a(static_cast<OSObject *>(o), p, nullptr, nullptr, nullptr); if (auto f = std::exchange(gAfterGate, nullptr)) f(); return e; } };
+ struct IOTimerEventSource {
+@@ -188,7 +190,7 @@ extern "C" {
+ IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *s) { return &static_cast<Surface *>(s)->memory; }
+ uint64_t native_legacy_surface_width(OSObject *s) { return static_cast<Surface *>(s)->w; } uint64_t native_legacy_surface_height(OSObject *s) { return static_cast<Surface *>(s)->h; }
+ uint64_t native_legacy_surface_stride(OSObject *s) { return static_cast<Surface *>(s)->stride; } uint64_t native_legacy_surface_allocation(OSObject *s) { return static_cast<Surface *>(s)->memory.bytes.size(); }
+-uint32_t native_legacy_surface_format(OSObject *) { return 0x42475241; } uint32_t native_legacy_surface_planes(OSObject *) { return 0; }
++uint32_t native_legacy_surface_format(OSObject *s) { return static_cast<Surface *>(s)->format; } uint32_t native_legacy_surface_planes(OSObject *) { return 0; }
+ bool native_legacy_prepare_scanout(void) { trace("prepare", {}); return !gFailing || any(gFailing); }
+ uint64_t mach_continuous_time(void) { return gNow + 5; }
+ void flush_dcache64(addr64_t, unsigned, int) {}
+@@ -200,11 +202,12 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t, const uint64_t
+ NOTE(native_legacy_surface_rejected, (uint64_t w, uint64_t h, uint32_t f, uint32_t, uint64_t, uint64_t, uint64_t), w, h, f)
+ NOTE(native_legacy_swap_stage, (unsigned s), s) NOTE(native_legacy_frame_observed, (unsigned k, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t), k)
+ NOTE(native_legacy_frame_colors_observed, (const uint32_t *, const uint64_t *, uint64_t))
++static unsigned gAgain;                          // times the frame on show was drawn again, because the GPU had lost it
+ static const void *gReport; static uint64_t gWrites;    // the frame whose copy is being reported; until when the GPU writes a copy that its client has lost
+ static bool writes() { return gCopyEnds > gNow || gWrites > gNow; }
+ extern "C" void native_legacy_transfer_observed(IOReturn e, const void *r, uint64_t n) {    // the GPU's is over (gCopyEnds is 0) when it is reported
+     trace("native_legacy_transfer_observed", {uint64_t(e), n});
+-    if (e) return; if (gReport == r) { gReport = nullptr; return; }
++    if (e) return; if (!r) { ++gAgain; if (kNumbered && writes()) bad("drawn again", 0, "while the GPU draws"); return; } if (gReport == r) { gReport = nullptr; return; }
+     if (kNumbered ? writes() : gCopyEnds && !gForgot) bad("drawn", 0, "while the GPU draws another one"); gDrawn[static_cast<const Request *>(r)->number] = true;
+     if (!kNumbered) return;
+     const Surface *s; uint32_t to[4], is; memcpy(&s, static_cast<const Request *>(r)->raw + kRequestSurfaces, 8); memcpy(to, static_cast<const Request *>(r)->raw + kRequestRect1, 16); memcpy(&is, gBoot.data(), 4);
+@@ -286,6 +289,9 @@ extern "C" bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *m, uint64_t
+     if (gCopyEnds && !gForgot || kNumbered && writes()) bad("offered", 0, "while another one is copied"); if (kNumbered && gCopyEnds) return false;    // forgotten, and not reported yet
+     ++gOffers; gCopyEnds = gNow + 3000000; gOffer = {currentRequest(), drawing(), frame, stride, w, h}; if (!kNumbered || (w == W && h == H && gEarly == 1)) gDrawn[drawing()] = true; return true;
+ }
++static bool gUntaken;                            // the client has not taken what it is offered: that can be taken back
++extern "C" bool native_legacy_gpu_revoke(uint64_t frame) { if (gOffer.frame != frame || !gUntaken) return false; gCopyEnds = 0; return true; }
++extern "C" void native_legacy_gpu_over(uint64_t) {}
+ extern "C" uint32_t pandora_gpu_issued(void) { return gOffers; }
+ extern "C" int pandora_gpu_wait(uint64_t fence, uint64_t ns) {    // a wait is not made with the gate: the others go on
+     ++gLooks; if (gUnknown) return EINVAL; const uint64_t end = gNow + ns; while (fence && writes() && gNow < end) run(std::min<uint64_t>(end - gNow, 1000000)); return fence && writes() ? ETIMEDOUT : 0;
+@@ -328,12 +334,12 @@ static void run(uint64_t ns) {                   // time goes by: the panel take
+     }
+ }
+ static uint32_t gFrom;                           // the first column that is shown of the next surface that is not the panel's size
+-static void shape(int i, uint64_t w, uint64_t h, uint64_t pad = 0) { Surface &s = gSurfaces[i]; s.w = w; s.h = h; s.stride = (w + pad) * 4; s.memory.bytes.assign(s.stride * h, uint8_t(i)); }
++static void shape(int i, uint64_t w, uint64_t h, uint64_t pad = 0) { Surface &s = gSurfaces[i]; s.w = w; s.h = h; s.stride = (w + pad) * 4; s.format = 0x42475241; s.memory.bytes.assign(s.stride * h, uint8_t(i)); }
+ static void begin(uint32_t seed) {
+     static Request pool[40]; gFree.clear(); for (Request &r : pool) giveBack(&r);
+     gRandom = seed; gNow = 1000000000; gSum = gChecks = 14695981039346656037ull; gLast = nullptr; word(0); gDone.clear(); gDraws.clear(); gSubmitted = gNumber = gTaken = 0; gCopyEnds = 0; gReading = nullptr;
+-    gLatch.at = gFence.at = gVsync.at = gRetry.at = 0; gFails = gFailing = gMaps = gConsole = gWakes = gWaits = gOffers = 0; gDrawn.clear(); gTold.clear(); gBeforeGate = gAfterGate = nullptr; gBootMap.refs = 1; gDirectDisplay = nullptr; gNoID = gForgot = false; gPanel = gNow + 1000000; gBootMap.bytes = &gBoot; memset(gRegs, 0, sizeof gRegs);
+-    const unsigned way = any(4); gDirect = way == 0 || way == 3; gCopies = way != 2; gEarly = any(3) != 0; gCopyFails = !any(4); gRetirement = gTransfer = 1; gPanelBlanked = false; native_legacy_panel_off = 0; gReuse = any(2);
++    gLatch.at = gFence.at = gVsync.at = gRetry.at = 0; gAgain = gFails = gFailing = gMaps = gConsole = gWakes = gWaits = gOffers = 0; gDrawn.clear(); gTold.clear(); gBeforeGate = gAfterGate = nullptr; gBootMap.refs = 1; gDirectDisplay = nullptr; gNoID = gForgot = false; gPanel = gNow + 1000000; gBootMap.bytes = &gBoot; memset(gRegs, 0, sizeof gRegs);
++    const unsigned way = any(4); gDirect = way == 0 || way == 3; gCopies = way != 2; gEarly = any(3) != 0; gCopyFails = !any(4) && !getenv("NOFAIL"); gRetirement = gTransfer = 1; gPanelBlanked = false; native_legacy_panel_off = 0; gReuse = any(2);
+     static char *room; if (!room) room = static_cast<char *>(malloc(sizeof(NativeLegacyDisplay))); else D->~NativeLegacyDisplay();
+     memset(room, 0, sizeof(NativeLegacyDisplay)); D = new (room) NativeLegacyDisplay;
+     static uint64_t pages[8192];
+@@ -341,7 +347,7 @@ static void begin(uint32_t seed) {
+     D->scanReturn.reset(); D->snapshotPin = {}; standbyBegin();
+     if (gDirect) { D->latchTimer = &gLatch; D->fenceTimer = &gFence; D->gopSurfaceFence = any(2); D->gopDirectPipeline = any(3) != 0; D->directOn = true; gDirectDisplay = D; }
+     D->clients = any(2) ? D : nullptr; retries(D, false);
+-    gReport = nullptr; gWrites = gWritesOn = gLooks = 0; gUnknown = gHangs = false; gResults.clear(); gFrom = 0;
++    gReport = nullptr; gWrites = gWritesOn = gLooks = 0; gUnknown = gHangs = gUntaken = false; gResults.clear(); gFrom = 0;
+     for (int i = 0; i < 6; ++i) shape(i, i < 3 ? W : i == 3 ? 40 : 72, i < 3 ? H : i == 3 ? 5 : 9, i == 4 ? 3 : 0);    // 3 is enlarged; 4 and 5 are shrunk
+     for (Surface &s : gSurfaces) { s.memory.wired = 0; s.memory.pa = 0x100000000ull + 0x1000000ull * unsigned(&s - gSurfaces); }
+ }
+@@ -402,7 +408,7 @@ static void game(uint32_t seed, bool taking) {
+         else if (what == 11 && taking) { if (cancel(0)) while (any(2) && cancel(0)) {} }
+         else if (what == 12 && taking) { if (D->queue.size() == 2) std::swap(D->queue[0], D->queue[1]); }
+         else if (what == 13 && !asked.empty()) { Request *r = asked.back(); asked.pop_back(); if (any(4)) queue(r); else { ++gTaken; giveBack(r); } }    // or refused by the family
+-        else if (what == 14 && taking && !any(4)) { D->cancelSwapsAfterTimeout(); gForgot = true; while (cancel(0, false)) {} if (remembered(D, false)) bad("the queue is emptied", seed, "some are remembered"); }    // its last client goes: no kick
++        else if (what == 14 && taking && !any(4)) { gUntaken = !any(3); D->cancelSwapsAfterTimeout(); gUntaken = false; gForgot = true; while (cancel(0, false)) {} if (remembered(D, false)) bad("the queue is emptied", seed, "some are remembered"); }    // its last client goes: no kick
+         run(any(9) * 1000000ull);
+     }
+     for (Request *r : asked) queue(r);
+@@ -440,13 +446,15 @@ static void scaled(uint32_t seed) {
+     plain(seed); gResults = {-1, -1, -1}; frames(3); is("three lost", seed, 3, 3, 3); frames(60); is("three lost, 60 later", seed, 63, 3, 63); frames(2); is("three lost, 62 later", seed, 65, 5, 63);
+     plain(seed); gResults = {-1, -1, -1, -1}; frames(3 + 60 + 1); is("four lost", seed, 64, 4, 64); frames(60); is("four lost, 60 later", seed, 124, 4, 124); frames(1); is("four lost, 61 later", seed, 125, 5, 124);
+     plain(seed); gResults = {-1, -1, -1}; frames(5); frames(1, 0); frames(1); is("three lost, and the panel's size", seed, 7, 5, 5);
++    plain(seed); gResults = {-1, -1, -1}; frames(3 + 59); frames(1, 0); gResults = {-1, -1, -1}; frames(3); is("three lost, the panel's size, three lost", seed, 66, 7, 65); frames(60); is("three lost, twice, 60 later", seed, 126, 7, 125); frames(1); is("three lost, twice, 61 later", seed, 127, 8, 125);
+     plain(seed); gResults = {-1, -1, 0, -1, -1}; frames(6); is("two lost, twice", seed, 6, 6, 4);
+     // Nobody had them, or nobody was there: the GPU has not failed.
+     plain(seed); gResults = {-4, -4, -4, -4}; frames(5); is("nobody had them", seed, 5, 5, 4); plain(seed); gCopies = false; frames(5); gCopies = true; frames(1); is("nobody was there", seed, 6, 1, 5);
+-    // The family gave up, the GPU is done with that one, and the report comes when the next one is being copied. It is not about that.
++    // The family gave up, the GPU is done with that one, and the report comes when the next one waits: that is begun then. A second report is about nothing.
+     for (int status : {0, -1}) for (int first : {3, 0}) {
+         plain(seed); gEarly = first ? 1 : 0; submit(first); const uint64_t old = gOffer.frame; gCopyEnds = 0; D->cancelSwapsAfterTimeout(); while (cancel(0, false)) {}
+-        submit(first + 1); run(ms); const uint64_t ends = gCopyEnds; D->gpuComplete(old, status); if (status ? gDone[2] != ends : !D->transferred) bad("a late report", seed, "is taken for the next one's"); is("a late report", seed, status ? 1 : 0, 2, 0); run(3 * ms); is("after a late report", seed, 1, 2, 0); quiet("a late report", seed);
++        submit(first + 1); run(ms); is("given up, before the report", seed, 0, 1, 0); D->gpuComplete(old, status); D->gpuComplete(old, 0); if (!D->transferred) bad("a late report", seed, "is taken for the next one's"); is("a late report", seed, 0, 2, 0); run(3 * ms); is("after a late report", seed, 1, 2, 0); quiet("a late report", seed);
++        plain(seed); gEarly = first ? 1 : 0; submit(first); gUntaken = true; D->cancelSwapsAfterTimeout(); gUntaken = false; while (cancel(0, false)) {} submit(first + 1); is("given up, and nobody has it", seed, 0, 2, 0); run(4 * ms); is("given up, and nobody has it", seed, 1, 2, 0);
+     }
+     // It is lost, and the GPU goes on writing: half a second, three, or as long as it likes. Nothing is drawn until it stops, and then without a new frame.
+     plain(seed); gResults = {-1}; gWritesOn = 500 * ms; submit(3); run(4 * ms); is("lost, half a second", seed, 1, 1, 1); if (gDone[1] < gWrites) bad("lost, half a second", seed, "drawn too early");
+@@ -455,10 +463,10 @@ static void scaled(uint32_t seed) {
+     // The GPU has been started again and does not know that fence.
+     plain(seed); gResults = {-1}; gWritesOn = 0; gUnknown = true; submit(3); run(4 * ms); is("lost, no such fence", seed, 1, 1, 1);
+     plain(seed); gResults = {-1}; gWritesOn = 60000 * ms; submit(3); run(4 * ms); is("lost, and started again", seed, 0, 1, 0); gWrites = 0; gUnknown = true; run(110 * ms); is("lost, and started again", seed, 1, 1, 1);
+-    // The family gives up after five seconds, and the GPU after six; its client reports it then, or is gone.
+-    for (bool gone : {false, true}) for (int first : {3, 0}) {
+-        plain(seed); submit(first); gCopyEnds = gNow + 6000 * ms; const uint64_t ends = gCopyEnds; run(5000 * ms); const size_t done = gDone.size(); D->cancelSwapsAfterTimeout(); gForgot = true; while (cancel(0, false)) {} if (gone) { gCopyEnds = 0; gWrites = ends; }
+-        submit(first + 1); run(900 * ms); is("given up, and still written", seed, done, 1, 0); run(220 * ms); if (gDone.size() != done + 1 || !gDone.count(2) || gDone[2] < ends) bad("given up, and still written", seed, "the next one is not drawn after it"); quiet("given up, and still written", seed);
++    // The family gives up after five seconds, and the GPU after six; its client reports it then, or is gone. Or the GPU after eleven, and the client hangs.
++    for (int how : {0, 1, 2}) for (int first : {3, 0}) {
++        plain(seed); submit(first); gCopyEnds = gNow + (how == 2 ? 11000 : 6000) * ms; const uint64_t ends = gCopyEnds; run(5000 * ms); const size_t done = gDone.size(); D->cancelSwapsAfterTimeout(); gForgot = true; while (cancel(0, false)) {} if (how) { gCopyEnds = 0; gWrites = ends; }
++        submit(first + 1); run(ends - gNow - 100 * ms); is("given up, and still written", seed, done, 1, 0); if (how == 1) { D->gpuComplete(gOffer.frame, kIOReturnAborted); run(10 * ms); } else run(220 * ms); if (gDone.size() != done + 1 || !gDone.count(2) || gDone[2] < ends) bad("given up, and still written", seed, "the next one is not drawn after it"); quiet("given up, and still written", seed);
+     }
+     // The panel is to go dark while it is copied, and it is lost: an old frame does not wake the panel. It comes when the panel is lit.
+     plain(seed); gResults = {-1}; submit(3); sheng_display_standby_notify(true); { const unsigned waits = gWaits; run(10 * ms); is("lost in the dark", seed, 0, 1, 0); if (gWaits != waits) bad("lost in the dark", seed, "the panel is woken"); } sheng_display_standby_notify(false); push(D); run(ms); is("lost in the dark, and lit", seed, 1, 1, 1);
+@@ -474,7 +482,7 @@ extern "C" const char *__asan_default_options() { return "detect_leaks=0"; }
+ int main(int argc, char **argv) {
+     const bool traces = gTraces = argc > 1 && !strcmp(argv[1], "trace"); gSay = getenv("SAY");
+     const uint32_t from = getenv("SEED") ? uint32_t(atoi(getenv("SEED"))) : 1, to = getenv("SEED") ? from : traces ? 3000 : 6000;
+-    if (traces) { for (uint32_t s = from; s <= to; ++s) { game(s, false); printf("%u %016llx %016llx %zu%s\n", s, (unsigned long long)gSum, (unsigned long long)gChecks, gDone.size(), gTold.c_str()); } return !gBad.empty(); }
++    if (traces) { for (uint32_t s = from; s <= to; ++s) { game(s, false); printf("%u %016llx %016llx %zu%s", s, (unsigned long long)gSum, (unsigned long long)gChecks, gDone.size(), gTold.c_str()); if (gAgain) printf(" again %u", gAgain); puts(""); } return !gBad.empty(); }
+     for (uint32_t seed = 1; seed <= 40; ++seed) scaled(seed);
+     // The three places one by one: the frame goes while it waits for the panel, while the GPU copies it, and while a screenshot holds it back.
+     for (uint32_t seed = 1; seed < 200; ++seed) {
+diff --git a/Test/check-fence-wait.py b/Test/check-fence-wait.py
+index 1801fb6115e8f9db346f093003f703f4d7463f8a..e7af9360fa2f1b59ce27c708b9a2f25fb3e74601 100644
+--- a/Test/check-fence-wait.py
++++ b/Test/check-fence-wait.py
+@@ -32,6 +32,9 @@ struct DirectSlot {uint64_t physical,midPhysical,lastPhysical;};
+ static uint64_t clockNow=1000000;
+ static uint64_t mach_absolute_time() { return clockNow; }
+ static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *out) { *out=time; }
++static void nanoseconds_to_absolutetime(uint64_t time,uint64_t *out) { *out=time; }
++static bool nobodyHasIt=true;
++static bool native_legacy_gpu_revoke(uint64_t frame) { assert(frame==7); return nobodyHasIt; }
+ static uint32_t native_legacy_direct[14];
+ static uint64_t native_legacy_swap_timeouts,native_legacy_e1_stats[16],native_legacy_last_display_wait;
+ static bool queryKnown;
+@@ -81,6 +84,10 @@ struct Display {
+     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false,gpuLate=false;
+     uint32_t gpuLateFence=0;
+     static bool gpuBusy(uint64_t,uint32_t *) {return false;}
++    uint64_t gpuFrame=7,gpuOut=0,gpuOutUntil=0;
++    bool lost=false;
++    unsigned pushes=0;
++    void pushLater() {++pushes;}
+     Timer timer;
+     Timer *fenceTimer=&timer,*latchTimer=nullptr;
+     void disarmFenceWatch() {fenceWatchArmed=false;}
+@@ -137,6 +144,11 @@ int main() {
+ #endif
+     assert(d.cancelSwapsAfterTimeout()==answer && !d.timer.delay && !d.fenceFor && !d.fenceCaptured);
+     assert(!d.tracked[0].request && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
++    assert(d.lost && d.pushes==1 && !d.gpuOut && !d.gpuOutUntil);   // it was handed back, and taken from the client before that had it
++    for (const bool taken : (const bool[]){false,true}) {   // one that was not: nothing, or it is the client's for four seconds
++        d.lost=false;d.gpuRequest=&b;nobodyHasIt=!taken;d.cancelSwapsAfterTimeout();
++        assert(!d.lost && d.pushes==1 && !d.gpuRequest && d.gpuOut==(taken?7:0) && d.gpuOutUntil==(taken?clockNow+4000000000ull:0));
++    }
+     // The family may reuse the cancelled request address.
+     query(true,160,159);assert(!d.gpuWrote(&b) && d.fenceTarget==160);
+     query(true,161,160);assert(d.gpuWrote(&b));
+diff --git a/Test/check-given-up.py b/Test/check-given-up.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba1959d60d8c450792851e4cb8b6a2d03b67b001
+--- /dev/null
++++ b/Test/check-given-up.py
+@@ -0,0 +1,205 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""The whole way of a frame that the GPU draws: the display driver, the presenter it goes through, and the package's own part, which holds it back while the
++machine sleeps and knows whether a copy is under way, each as it stands in the source, on the model of check-dropped-swap.py. The GPU's client is a model:
++it takes a frame, gives the GPU its command, the GPU writes the panel's memory, and the client reports it, and each step can be late.
++Asked are the pixels that stay: no frame that the family gave up may come over a newer one, one that was handed back is on the panel in the end, whoever
++draws it, and the machine's sleep hears of the end of every copy.
++usage: BOARD=PACKAGE check-given-up.py [DISPLAY PRESENTER]"""
++from pathlib import Path
++import os, re, subprocess, sys, tempfile
++
++here = Path(__file__).resolve().parent
++display, presenter = map(Path, sys.argv[1:3]) if len(sys.argv) > 2 else (here.parent / 'NativeLegacyDisplay.cpp', here.parent / 'NativeGOPPresenter.cpp')
++package = Path(os.environ['BOARD'])
++model = {'__file__': str(here / 'check-dropped-swap.py')}
++sys.argv[1:] = [str(display)]
++text = (here / 'check-dropped-swap.py').read_text()
++exec(text[:text.index('\nwith tempfile.')], model)
++
++def cut(t, start, end): return t[t.index(start):t.index(end, t.index(start))]
++probe, sleep = ((package / f).read_text() for f in ('LegacyDisplayProbe.cpp', 'WujiSleep.cpp'))
++probe = cut(probe, "// The whole machine's sleep (WujiDisplayStandby.cpp) stops the pictures here.", '__attribute__((noinline)) void native_legacy_retirement_observed(')
++probe = probe.replace(cut(probe, '// A still screen draws nothing by itself.', '#endif\n// WujiDisplayStandby.cpp: the panel is not to be dark'), '').replace(cut(probe, 'extern "C" void native_legacy_queue_push(', 'extern "C" void native_legacy_thaw('), '')
++sleep = cut(sleep, 'bool copyStuck() {', 'int stopPart(')
++probe += next(l for l in model['text'].splitlines() if l.startswith('extern "C" void native_legacy_gpu_finished('))
++stuck = int(re.search(r'kStuckMs = (\d+)', (package / 'WujiSleep.cpp').read_text())[1])
++client = re.sub(r'#include <[^>]*>\n', '', re.sub(r'__asm__ volatile\("dsb[^;]*;', '', presenter.read_text())).replace(' override', '')
++
++harness = model['harness']
++def swap(old, new, start=None):          # the text itself, or from start to it
++    global harness
++    old = cut(harness, start, old) if start else old
++    assert harness.count(old) == 1, old[:80]
++    harness = harness.replace(old, new)
++swap('struct IOService : OSObject {}; struct IOUserClient; struct IOLock;', r'''
++struct OSDictionary : OSObject {}; struct IOLock {}; typedef int wait_result_t;
++enum { kIOReturnTimeout = -6, kIOReturnNotOpen = -7, kIOReturnUnderrun = -8, kIOReturnError = -9, kIOMapInhibitCache = 8, kIODirectionIn = 1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTED = 2, THREAD_ABORTSAFE = 2, kMillisecondScale = 1000000 };
++#define TASK_NULL nullptr
++#define kIOClientPrivilegeAdministrator "root"
++#define OSDeclareDefaultStructors(T)
++#define OSDefineMetaClassAndStructors(T, S)
++static IOMemoryMap *panelMemory();
++struct IOService : OSObject {
++    virtual bool start(IOService *) { return true; } virtual void stop(IOService *) {} virtual void free() {} void registerService() {} bool terminate() { return true; } bool attach(IOService *) { return true; } void detach(IOService *) {}
++    IOMemoryMap *mapDeviceMemoryWithIndex(unsigned, int) { return panelMemory(); }
++    virtual bool handleOpen(IOService *, IOOptionBits, void *) { return false; } virtual void handleClose(IOService *, IOOptionBits) {} virtual bool handleIsOpen(const IOService *) const { return false; }
++    bool open(IOService *c) { return handleOpen(c, 0, nullptr); } void close(IOService *c) { handleClose(c, 0); }
++};
++struct IOExternalMethodArguments { const void *structureInput; uint32_t structureInputSize; void *structureOutput; uint32_t structureOutputSize; IOMemoryDescriptor *structureInputDescriptor, *structureOutputDescriptor; };
++struct IOExternalMethodDispatch { IOReturn (*function)(OSObject *, void *, IOExternalMethodArguments *); uint32_t a, b, c, d; };
++struct IOUserClient : IOService {
++    virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; } virtual IOReturn clientClose() { return 0; } virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return 0; } virtual IOReturn clientMemoryForType(UInt32, IOOptionBits *, IOMemoryDescriptor **) { return 0; }
++    static IOReturn clientHasPrivilege(void *, const char *) { return 0; }
++};
++static IOLock gGate; static IOLock *IOLockAlloc() { return &gGate; } static void IOLockFree(IOLock *) {} static void IOLockWakeup(IOLock *, void *, bool);
++static wait_result_t IOLockSleepDeadline(IOLock *, void *, uint64_t, int) { return THREAD_TIMED_OUT; }
++static void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *d) { *d = gNow; } static void task_reference(task_t) {} static void task_deallocate(task_t) {}''')
++swap('struct IOMemoryMap : OSObject {', 'struct IOMemoryDescriptor; struct IOMemoryMap : OSObject { IOMemoryDescriptor *getMemoryDescriptor() { return nullptr; }')
++swap('IOReturn prepare() {', 'IOReturn prepare(int = 0) {'); swap('void complete() { if (--wired < 0) abort(); }', 'IOReturn complete(int = 0) { if (--wired < 0) abort(); return 0; }')
++swap('static std::function<void()> gReading;', 'static unsigned gNoMap; static std::function<void()> gPreparing, gReading;')    # the client cannot map the next so many; just before a frame is drawn
++swap('    IOMemoryMap *map(IOOptionBits) {', '    static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, int, task_t) { return nullptr; }\n    IOMemoryMap *createMappingInTask(task_t, uint64_t, int) { if (gNoMap) { --gNoMap; return nullptr; } view.bytes = &bytes; ++view.refs; return &view; }\n    IOMemoryMap *map(IOOptionBits) {')
++swap('n == "fb-half" ? 1', 'n == "fb-half" || n == "fb-gpu" || n == "fb-diff" ? 1')
++swap('if (!fetches() && !gDrawn[current->number])', 'if (false)')
++swap('{ trace("prepare", {});', '{ trace("prepare", {}); if (auto f = std::exchange(gPreparing, nullptr)) f();')
++swap('NOTE(native_legacy_pm_observed', '', 'static const void *gReport; static uint64_t gWrites;'); swap(' NOTE(native_legacy_gpu_fallback_observed, (int s), uint64_t(s))', '')
++swap('if (thaws()) { gStandby.frozen = false;', 'if (thaws()) { native_legacy_thaw(); gStandby.frozen = false;'); swap('static bool wuji_dpu_refresh(bool) { return true; }', 'extern "C" bool wuji_display_dark(void); static unsigned gInTheDark; static bool wuji_dpu_refresh(bool on) { gInTheDark += on && wuji_display_dark(); return true; }')
++swap('static bool gAnother;', 'extern "C" void native_legacy_thaw(void); static bool gAnother;')
++swap('static uint32_t gRandom;', r'''
++static const void *gReport; static uint64_t gWrites, gWritesOn, native_legacy_transfer_calls, native_legacy_transfer_good, native_legacy_transfer_request, native_legacy_transfer_bytes, native_legacy_gpu_fallbacks; static unsigned gLooks; static bool gUnknown, gHangs, gUntaken; static std::vector<int> gResults;
++static int native_legacy_transfer_status; static uint32_t native_legacy_prepare_reason, native_legacy_prepare_attempts, native_legacy_gpu_last_status; static void (*boot_progress_stage)(const char *);
++#undef TASK_NULL
++#define TASK_NULL nullptr
++#include "presenter.inc"
++int proc_selfpid(void) { return 1; }
++#define XNU_TARGET_OS_OSX 1
++enum { kLegacyLastSwapID = 0, kStuckMs = STUCK }; static uintptr_t native_legacy_object; static IOService *gpuHandoffPresenter;
++extern "C" bool wuji_dpu_offer(IOService *, void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t) __attribute__((weak));
++#include "probe.inc"
++static uint64_t absMs(uint64_t t) { return t / 1000000; }
++#include "sleep.inc"
++#undef XNU_TARGET_OS_OSX
++// The GPU's client: 0 it waits, 1 it is woken, 2 it has a frame, 3 the GPU writes it, 4 it is written, and to be reported. gCopyEnds: when the next step
++// is. A frame's bytes are all the same.
++constexpr uint64_t ms = 1000000, kNever = 1ull << 60;
++static struct { int step; NGPSwap swap; uint64_t take, give, write, report; int says; bool mute; unsigned taken; } P;
++static uint32_t gIssued, gPassed, gLastID; static const char kConnection = 0;
++extern "C" uint32_t pandora_gpu_issued(void) { return gIssued; }
++extern "C" int pandora_gpu_wait(uint64_t fence, uint64_t ns) { const uint64_t end = gNow + ns; while (fence > gPassed && gNow < end) run(ms); return fence > gPassed ? ETIMEDOUT : 0; }
++static void IOLockWakeup(IOLock *, void *, bool) { if (!P.step) { P.step = 1; gCopyEnds = gNow + P.take; } }
++static void clientStep() {
++    const auto then = [](int step, uint64_t after) { P.step = step; gCopyEnds = step ? gNow + after + 1 : 0; };
++    if (P.step == 1) {
++        const NGPWait q = {100}; const IOReturn e = native_gop_handoff_call(NGP_METHOD_WAIT_SWAP, &kConnection, nullptr, &q, sizeof q, &P.swap, sizeof P.swap);
++        if (e == kIOReturnNoMemory) then(1, 0); else if (e) then(0, 0); else { ++P.taken; then(2, P.give); }
++    } else if (P.step == 2) { ++gIssued; then(3, P.write); }
++    else if (P.step == 3) {
++        gPassed = gIssued; if (!P.says) for (unsigned i = 0; i < W * H; ++i) reinterpret_cast<uint32_t *>(gBoot.data())[i] = *reinterpret_cast<const uint8_t *>(P.swap.address) * 0x10101u | 0xff000000u;
++        then(4, P.report);
++    } else if (P.step == 4) {
++        const NGPComplete q = {P.swap.sequence, uint32_t(P.says), 0}; then(1, 0);
++        if (!std::exchange(P.mute, false)) (void)native_gop_handoff_call(NGP_METHOD_COMPLETE_SWAP, &kConnection, nullptr, &q, sizeof q, nullptr, 0);
++    }
++}
++'''.replace('STUCK', str(stuck)), '// The one it was offered last;')
++swap('static void run(uint64_t ns) {', 'static void copyOver() { clientStep(); }\n', 'static void copyOver() {')
++swap('// Frames of another size than the panel\'s, for the whole of it.', '', 'static void game(')
++harness = harness[:harness.index('#ifdef NUMBERED\nstatic void is(')] + r'''
++extern "C" const char *__asan_default_options() { return "detect_leaks=0"; }
++static IOMemoryMap *panelMemory() { ++gBootMap.refs; return &gBootMap; }
++static void clean(uint32_t seed) {
++    static IOService nub; if (gpuHandoffPresenter) gpuHandoffPresenter->stop(&nub);
++    plain(seed); P = {0, {}, ms / 10, ms / 10, 3 * ms, ms / 10}; gIssued = gPassed = 0; gNoMap = 0; gPreparing = nullptr; gInTheDark = 0; gpuFreeze = {}; native_legacy_transfer_good = 0; for (auto &n : native_legacy_picture) n = 0; gCopyId = gThawId = 0; native_legacy_object = uintptr_t(&gLastID); for (Surface &s : gSurfaces) s.memory.refs = 1;
++    gpuHandoffPresenter = native_gop_presenter_create(); if (!gpuHandoffPresenter->start(&nub) || !native_legacy_freeze_init()) abort();
++    P.step = 1; clientStep(); submit(-1); run(20 * ms);    // a black one, and the client waits
++}
++static unsigned wrong(int surface) { unsigned n = 0; for (unsigned i = 0; i < W * H; ++i) n += (reinterpret_cast<uint32_t *>(gBoot.data())[i] & 0xffffff) != (surface < 0 ? 0 : surface * 0x10101u); return n; }
++static void mustShow(const std::string &what, uint32_t seed, int surface) { if (const unsigned n = wrong(surface)) bad(what, seed, std::to_string(n) + " of 512 pixels are another frame's"); }
++static void must(const std::string &what, uint32_t seed, bool good, const char *how) { if (!good) bad(what, seed, how); }
++#define MUST(x) must(what, seed, (x), #x)
++static void goOn() { P.take = P.give = ms / 10; P.write = 3 * ms; gCopyEnds = gNow + 1; }     // the client, wherever it hangs
++static void giveUp() { D->cancelSwapsAfterTimeout(); while (cancel(0, false)) {} }
++struct Off {
++    static void mac() { wuji_display_standby_hint(2, true); Request *r = gFree.back(); memset(r->raw, 0, sizeof r->raw); const uint32_t size[2] = {W, H}; memcpy(r->raw + kRequestDims, size, 8); if (D->validateSwap(r)) abort(); }
++    static void machine() { gStandby.held = gStandby.frozen = gStandby.inSystemSleep = true; (void)native_legacy_freeze(); }
++    static void over(void (*off)()) { if (off == mac) wuji_display_standby_hint(2, false); else { gLastID = gNumber; wuji_display_wake(); } }
++};
++static bool idle() { const bool was = gpuFreeze.on, is = native_legacy_freeze(); gpuFreeze.on = was; return is && !native_legacy_copying() && !copyEnds(); }
++
++int main() {
++    gSay = getenv("SAY");
++    for (uint32_t seed = 1; seed <= 12; ++seed) {
++        // The client has not taken it, has it and has given the GPU nothing, or the machine sleeps; the family gives up after five seconds and a bright or a
++        // black one comes. 40 ms later the old one goes on. The new one stays, it comes at once where nobody has the old one, and only that is reported.
++        for (const char *stage : {"not taken", "taken", "asleep", "written"}) for (int next : {5, 1, 4, -1}) {
++            const std::string what = std::string("given up, ") + stage + (next < 0 ? ", then a black one" : next == 1 ? ", then one of the panel's size" : next == 4 ? ", then one for the CPU" : ", then a bright one"); clean(seed); shape(4, W * 2 + 1, H);
++            if (*stage == 'n') P.take = kNever; else if (*stage == 't') P.give = kNever; else if (*stage == 'w') P.write = kNever; else Off::machine();
++            submit(3); run(5000 * ms); giveUp(); const uint64_t good = native_legacy_transfer_good;
++            const bool has = *stage == 't' || *stage == 'w'; submit(next); run(40 * ms); if (has) MUST(!gDone.count(3) && !idle() && native_legacy_transfer_good == good && !wrong(-1)); else if (next < 0 || next == 4) MUST(gDone.count(3));
++            if (*stage == 'a') Off::over(Off::machine); else goOn(); run(20 * ms); if (has) { MUST(gDone.count(3)); mustShow(what, seed, next); }
++            run(6000 * ms); mustShow(what, seed, next); MUST(!gDone.count(2) && gDone.count(3) && D->queue.empty() && !D->transferred && !gRetry.at && idle()); MUST(P.taken == has + (next == 5 || next == 1)); MUST(native_legacy_transfer_good == good + 1);
++        }
++        // Nothing comes after it: the panel is as before once it has ended, and the machine may sleep. The same when the thaw handed it on.
++        for (bool thawed : {false, true}) for (bool fails : {false, true}) {
++            const std::string what = std::string("given up, ") + (thawed ? "after the thaw" : "handed on at once") + (fails ? ", and it fails" : ""); clean(seed); if (thawed) Off::machine(); P.give = kNever; submit(3); if (thawed) { run(10 * ms); MUST(native_legacy_freeze()); Off::over(Off::machine); }
++            run(5000 * ms); const uint64_t good = native_legacy_transfer_good; giveUp(); run(100 * ms); MUST(!native_legacy_freeze() && native_legacy_copying()); gpuFreeze.on = false; if (fails) P.says = kIOReturnError; goOn(); run(20 * ms);
++            MUST(native_legacy_freeze()); gpuFreeze.on = false; MUST(!native_legacy_copying() && !copyEnds()); MUST(native_legacy_transfer_good == good + 1 && !gDone.count(2)); mustShow(what, seed, -1); MUST(P.taken == 1);
++        }
++        // The client is gone: at once. It hangs for good: within another five seconds, and all the later ones are drawn. When it comes back after all, its old frame
++        // does not stay.
++        for (int next : {5, -1}) { const std::string what = "given up, and the client goes"; clean(seed); P.give = kNever; submit(3); run(5000 * ms); giveUp(); submit(next); run(1000 * ms); MUST(!gDone.count(3)); P.step = 0; gCopyEnds = 0; native_gop_handoff_close(&kConnection); run(ms); MUST(gDone.count(3)); mustShow(what, seed, next); run(3000 * ms); mustShow(what, seed, next); MUST(idle()); }
++        // Its end comes while a screenshot is made, with the next one waiting. The CPU knows then that the panel's memory is not as it left it.
++        { const std::string what = "given up, and the client goes when the next one waits"; clean(seed); P.give = kNever; submit(3); run(5000 * ms); giveUp(); submit(1); run(4900 * ms); mustShow(what, seed, 1); MUST(D->snapshotPin.begin(0, &gSurfaces[0].memory)); submit(1); goOn(); P.report = kNever; run(20 * ms); MUST(!wrong(3)); P.step = 0; gCopyEnds = 0; native_gop_handoff_close(&kConnection); run(ms); MUST(gDone.size() == 2); if (D->snapshotPin.end().rekick) D->kickSwapQueue(); run(100 * ms); mustShow(what, seed, 1); MUST(gDone.size() == 3); }
++        { const std::string what = "given up, a black one, and the client comes back"; clean(seed); P.give = kNever; submit(3); run(5000 * ms); giveUp(); submit(-1); run(4900 * ms); MUST(gDone.count(3)); goOn(); run(20 * ms); mustShow(what, seed, -1); run(2000 * ms); MUST(wantsOff() && gStandby.state == SHENG_DISP_STATE_ASLEEP && !gRetry.at && !gMaps && idle()); }
++        { const std::string what = "given up, and the client hangs, and the CPU draws"; clean(seed); shape(4, W * 2 + 1, H); P.give = kNever; submit(3); run(5000 * ms); giveUp(); MUST(!idle()); submit(4); run(4900 * ms); mustShow(what, seed, 4); MUST(idle()); }
++        for (int next : {5, 1}) {
++            const std::string what = "given up, and the client hangs"; clean(seed); P.give = kNever; submit(3); run(5000 * ms); giveUp(); const uint64_t from = gNow; submit(next); run(4900 * ms); MUST(gDone.count(3) && gDone[3] >= from + 3000 * ms); mustShow(what, seed, next);
++            for (int i = 0; i < 5; ++i) { submit(next + (i & 1 ? 0 : -1)); run(20 * ms); MUST(gDone.size() == size_t(3 + i) && D->queue.empty()); mustShow(what, seed, next + (i & 1 ? 0 : -1)); } MUST(idle());
++            goOn(); run(200 * ms); mustShow(what + ", and comes back", seed, next - 1); MUST(D->queue.empty() && !gRetry.at && idle()); submit(next); run(200 * ms); mustShow(what + ", and comes back", seed, next); MUST(P.taken == 2);
++        }
++        // One that is handed back already, and the family gives up those behind it: it is drawn all the same, late, or by the CPU if nobody has it.
++        for (bool taken : {false, true}) { const std::string what = "handed back, and those behind it given up"; clean(seed); (taken ? P.give : P.take) = kNever; submit(1); submit(2); run(5000 * ms); giveUp(); run(20 * ms); if (!taken) mustShow(what, seed, 1); goOn(); run(200 * ms); mustShow(what, seed, 1); MUST(D->queue.empty() && !D->transferred && !gRetry.at && idle()); submit(3); run(200 * ms); mustShow(what, seed, 3); }
++        // The report does not get through. The client asks for the next one, and that tells.
++        for (int frame : {3, 1}) { const std::string what = "the report is lost"; clean(seed); P.mute = true; submit(frame); run(50 * ms); MUST(gDone.count(2) && D->queue.empty() && !D->transferred && idle()); mustShow(what, seed, frame); submit(4); run(50 * ms); MUST(gDone.count(3) && P.taken == 2); mustShow(what, seed, 4); }
++        // The driver stops: nothing is written any more when stop() is over, or the client hangs and stop() does not.
++        for (const char *stage : {"not taken", "taken", "written"}) for (int frame : {3, 1}) {
++            const std::string what = std::string("stopped, ") + stage; clean(seed); (*stage == 'n' ? P.take : *stage == 't' ? P.give : P.write) = 300 * ms; if (seed & 2) { shape(4, W * 2 + 1, H); submit(4); } submit(frame); if (seed & 1) submit(4); run(5 * ms); D->stop(nullptr); const auto was = gBoot; run(8000 * ms); MUST(gBoot == was); MUST(P.taken == (*stage != 'n'));
++            native_gop_handoff_close(&kConnection); for (Surface &s : gSurfaces) MUST(s.memory.refs == 1); }
++        { const std::string what = "stopped, and the client hangs"; clean(seed); P.give = kNever; submit(3); run(5 * ms); const uint64_t from = gNow; D->stop(nullptr); MUST(gNow - from > 1000 * ms && gNow - from < 3000 * ms); }
++        // The last frame, of the panel's size, is handed back at once, and then lost: the client cannot map it, says so, or goes. The CPU draws it, once, or at its
++        // second try; if the panel is to be dark by then, when it is lit, and an old frame does not wake it.
++        for (const char *lost : {"cannot map it", "fails", "goes"}) for (bool dark : {false, true}) for (unsigned fails : {0, 1}) {
++            const std::string what = std::string("the last one, and the client ") + lost + (dark ? ", in the dark" : "") + (fails ? ", and the CPU at first" : ""); clean(seed); gFails = fails; P.take = 3 * ms;
++            if (*lost == 'c') gNoMap = 1; else if (*lost == 'f') P.says = kIOReturnError; else P.give = kNever;
++            submit(1); if (gDone.size() != 2) bad(what, seed, "not handed back at once"); run(ms); if (dark) Off::mac(); run(4 * ms); if (*lost == 'g') { P.step = 0; gCopyEnds = 0; native_gop_handoff_close(&kConnection); } run(20 * ms);
++            if (dark) { const unsigned slow = gStandby.audit.wait_slow; run(876 * ms); MUST(!gMaps && wantsOff() && gStandby.audit.wait_slow == slow && gStandby.state == SHENG_DISP_STATE_ASLEEP); const uint64_t good = native_legacy_transfer_good; Off::over(Off::mac); for (int n = 0; n < 300 && wrong(1); ++n) run(ms); MUST(!gStandby.state && native_legacy_transfer_good == good + 1); run(300 * ms); }
++            mustShow(what, seed, 1); run(6000 * ms); mustShow(what, seed, 1); MUST(gMaps == 1 + fails && gDone.size() == 2 && !gRetry.at && !wantsOff() && idle()); submit(3); run(100 * ms); mustShow(what, seed, 3); MUST(gDone.size() == 3); }
++        // Each has its second try, and no third.
++        { const std::string what = "lost, and the CPU fails too"; clean(seed); for (int frame : {1, 2}) { P.says = kIOReturnError; gFails = 1; submit(frame); run(20 * ms); mustShow(what, seed, frame); MUST(!gFails && gMaps == 2 * unsigned(frame)); } gFails = 100; submit(0); run(6000 * ms); MUST(gMaps == 6 && !gRetry.at && !wrong(2)); gFails = 0; P.says = 0; submit(1); run(100 * ms); mustShow(what, seed, 1); }
++        // After the machine's sleep a picture has arrived when one that was begun after it has, not the one that waited.
++        { const std::string what = "a picture after the sleep"; clean(seed); Off::machine(); submit(1); run(20 * ms); Off::over(Off::machine); run(1500 * ms); mustShow(what, seed, 1); MUST(!native_legacy_picture[0]); submit(3); run(100 * ms); MUST(native_legacy_picture[0] == 1); }
++        // The same of a half-float one, 1.0 everywhere; and while a screenshot is made in that memory it is left alone.
++        { const std::string what = "the last one, half-float"; clean(seed); Surface &s = gSurfaces[1]; s.format = 0x52476841; s.stride = W * 8; s.memory.bytes.resize(W * 8 * H); for (size_t i = 0; i < s.memory.bytes.size(); ++i) s.memory.bytes[i] = i & 1 ? 0x3c : 0; P.says = kIOReturnError; submit(1); MUST(gDone.size() == 2); run(20 * ms); mustShow(what, seed, 255); MUST(gMaps == 1 && idle()); }
++        { const std::string what = "the last one, behind a screenshot"; clean(seed); gNoMap = 1; P.take = 3 * ms; submit(1); MUST(D->snapshotPin.begin(0, &gSurfaces[0].memory)); run(100 * ms); MUST(!gMaps && !wrong(-1)); if (D->snapshotPin.end().rekick) D->kickSwapQueue(); run(ms); mustShow(what, seed, 1); MUST(gMaps == 1 && idle()); }
++        // Another one is there, or comes in the dark: that is drawn, and the lost one is not drawn over it.
++        for (bool dark : {false, true}) { const std::string what = "lost, and another one comes"; clean(seed); gNoMap = 1; P.take = 3 * ms; submit(1); if (!dark) submit(2); run(ms); if (dark) { Off::mac(); run(800 * ms); submit(2); wuji_display_standby_hint(2, false); } run(3000 * ms); mustShow(what, seed, 2); MUST(gDone.size() == 3 && gMaps == !dark && D->queue.empty() && !gRetry.at); }
++        // The client goes while the machine sleeps, with a frame that was handed back.
++        { const std::string what = "lost in the machine's sleep"; clean(seed); Off::machine(); submit(1); run(20 * ms); native_gop_handoff_close(&kConnection); run(1000 * ms); MUST(!gMaps); Off::over(Off::machine); run(1000 * ms); mustShow(what, seed, 1); MUST(gMaps == 1 && idle()); }
++        // It is lost, the GPU still writes, and nobody submits any more: the CPU waits for the GPU's end.
++        { const std::string what = "lost, and still written"; clean(seed); P.write = 4000 * ms; submit(1); run(10 * ms); native_gop_handoff_close(&kConnection); run(100 * ms); MUST(!gMaps); run(5000 * ms); mustShow(what, seed, 1); MUST(gMaps == 1 && !gRetry.at && idle()); }
++        // The panel is lit, the frame that waited is about to be drawn, and macOS wants it dark again: it goes dark, and the frame comes when it is lit.
++        for (bool handed : {false, true}) { const std::string what = "lit, and dark again at once"; clean(seed); P.take = 3 * ms; if (handed) gNoMap = 1; else gFails = 1; if (handed) submit(1); else queue(check(1, true)); run(ms / 2); Off::mac(); run(1000 * ms); MUST(gStandby.state == SHENG_DISP_STATE_ASLEEP);
++            gPreparing = [] { wuji_display_standby_hint(2, true); }; Off::over(Off::mac); run(1500 * ms); MUST(!gPreparing && gStandby.hints == 3 && wantsOff() && !gInTheDark && gStandby.state == SHENG_DISP_STATE_ASLEEP); Off::over(Off::mac); run(1500 * ms); MUST(!wantsOff() && !gStandby.state && gDone.size() == 2 && D->queue.empty()); if (handed) mustShow(what, seed, 1); }
++    }
++    for (const auto &b : gBad) if (b.second > 1) printf("  %s: %u times\n", b.first.c_str(), b.second);
++    if (!gBad.empty()) return 1;
++    puts("PASS: a frame the family gave up never comes over a newer one, one that was handed back is on the panel in the end, and the machine's sleep hears of the end of every copy");
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory(prefix='gop-given-up-') as directory:
++    root = Path(directory)
++    for name, content in {'head.inc': model['head'], 'body.inc': model['body'], 'board.inc': model['board'], 'presenter.inc': client, 'probe.inc': probe, 'sleep.inc': sleep, 'test.cpp': harness}.items(): (root / name).write_text(content)
++    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O1', '-g', '-w', '-DBOARD', '-DNUMBERED', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-I', str(here.parent), '-I', str(root), str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
++    sys.exit(subprocess.run([str(root / 'test')]).returncode)
+diff --git a/Test/check-gpu-handoff.py b/Test/check-gpu-handoff.py
+index 407f6e7168531edf628d417c97c4693ae48a6333..2932e1d204518883c385dd8427c551de4162995a 100644
+--- a/Test/check-gpu-handoff.py
++++ b/Test/check-gpu-handoff.py
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """NativeGOPPresenter.cpp as it stands, on a small model of IOKit: every frame that is taken is reported to the display driver once, under its number,
+-whether the client completes it, cannot map it, or goes away; and a connection that goes takes nothing with it that is another one's.
++whether the client completes it, cannot map it, loses the report, or goes away, or it is taken back before the client has it; and a connection that goes
++takes nothing with it that is another one's, and leaves nothing of its own.
+ usage: check-gpu-handoff.py [SOURCE]"""
+ from pathlib import Path
+ import os, re, subprocess, sys, tempfile
+@@ -98,6 +99,17 @@ int main() {
+     one("the client goes with a frame", [] { NGPSwap s; wait(&kOld, &s); is(offer(6)); is(!wait(&kOld, &s)); is(gOld.refs == 2); native_gop_handoff_close(&kOld); is(gOld.refs == 1 && gSurface[0]->refs == 1); is(said({{6, kIOReturnAborted}})); is(!offer(7)); is(complete(s.sequence, 0) == kIOReturnBadArgument); is(said({})); native_gop_handoff_close(&kOld); is(said({})); });
+     one("the client goes before it took it", [] { NGPSwap s; wait(&kOld, &s); is(offer(6)); native_gop_handoff_close(&kOld); is(said({{6, kIOReturnUnsupported}})); is(!offer(7)); });
+     one("the client goes while it is mapped", [] { NGPSwap s; wait(&kOld, &s); is(offer(6)); gMapping = [] { native_gop_handoff_close(&kOld); }; is(wait(&kOld, &s) == kIOReturnNoMemory); is(said({{6, kIOReturnAborted}})); is(!offer(7)); });
++    one("taken back", [] {
++        NGPSwap s; wait(&kOld, &s); is(!native_gop_gpu_revoke(1)); is(offer(1)); is(!native_gop_gpu_revoke(2)); is(native_gop_gpu_revoke(1)); is(!native_gop_gpu_revoke(1)); is(gSurface[0]->refs == 1); is(wait(&kOld, &s) == kIOReturnTimeout);
++        is(offer(2)); is(!wait(&kOld, &s)); is(!native_gop_gpu_revoke(2)); is(!offer(3)); is(said({})); is(!complete(s.sequence, 0)); is(said({{2, 0}})); is(!native_gop_gpu_revoke(2)); is(offer(3)); });
++    is(said({{3, kIOReturnUnsupported}}));
++    one("the report is lost", [] {    // and the client asks for the next one
++        NGPSwap s, n; wait(&kOld, &s); is(offer(1)); is(!wait(&kOld, &s)); is(wait(&kNew, &n, &gNew) == kIOReturnTimeout); is(said({})); is(wait(&kOld, &n) == kIOReturnTimeout); is(said({{1, kIOReturnAborted}})); is(complete(s.sequence, 0) == kIOReturnBadArgument); is(said({}));
++        gReported = [] { is(offer(3)); }; is(offer(2)); is(!wait(&kOld, &s)); is(!wait(&kOld, &n) && n.sequence != s.sequence); is(said({{2, kIOReturnAborted}})); is(!complete(n.sequence, 0)); is(said({{3, 0}})); });
++    one("the client goes while it is mapped, and nothing of it stays", [] { NGPSwap s; wait(&kOld, &s); is(offer(6)); gMapping = [] { native_gop_handoff_close(&kOld); }; is(wait(&kOld, &s) == kIOReturnNoMemory); is(gOld.refs == 1 && gSurface[0]->refs == 1); is(said({{6, kIOReturnAborted}})); });
++    one("another connection of the same task", [] {    // it has its own mappings: those of the first go with that
++        NGPSwap s; wait(&kOld, &s); is(offer(1)); is(!wait(&kOld, &s)); const uint32_t id = s.reserved; is(!complete(s.sequence, 0)); is(offer(2)); is(!wait(&kOther, &s) && s.reserved != id && gMaps == 2); native_gop_handoff_close(&kOld); is(said({{1, 0}})); is(!complete(s.sequence, 0)); is(said({{2, 0}}));
++        is(offer(3)); is(!wait(&kOther, &s) && gMaps == 2); is(!complete(s.sequence, 0)); is(said({{3, 0}})); native_gop_handoff_close(&kOther); is(gOld.refs == 1 && gSurface[0]->refs == 1); });
+     one("another connection goes", [] {
+         NGPSwap s; native_gop_handoff_close(&kOther); wait(&kOld, &s); native_gop_handoff_close(&kOther); is(offer(8)); native_gop_handoff_close(&kOther); is(!wait(&kOld, &s)); native_gop_handoff_close(&kOther); is(said({})); is(!complete(s.sequence, 0)); is(said({{8, 0}}));
+         const uint32_t id = s.reserved; native_gop_handoff_close(&kOther); is(offer(9)); is(!wait(&kOld, &s) && s.reserved == id && gMaps == 1); is(!complete(s.sequence, 0)); is(said({{9, 0}})); });
+diff --git a/Test/check-scaled-swap.py b/Test/check-scaled-swap.py
+index 7e1f77724676b54923a640d5186e431fbfacecf3..bfd87529dc56a3552fb46d3f3e13298f4879ff0b 100644
+--- a/Test/check-scaled-swap.py
++++ b/Test/check-scaled-swap.py
+@@ -208,6 +208,7 @@ static bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t strid
+     std::memcpy(gOffered, offer, sizeof(offer));
+     return gTakes;
+ }
++static void native_legacy_gpu_over(uint64_t) {}
+ static uint32_t pandora_gpu_issued() { return 1; }
+ static int pandora_gpu_wait(uint64_t, uint64_t) { return 0; }
+ static void noteSurface(OSObject *, IOMemoryDescriptor *) {}
+@@ -236,7 +237,9 @@ struct Display {
+     const OriginalLegacySwapRequest *gpuRequest = nullptr;
+     struct Tracked { bool gpuFailed; } tracked = {};
+     const Tracked *trackedAs(const OriginalLegacySwapRequest *) const { return &tracked; }
+-    uint64_t gpuTraceRequest = 0, gpuLength = 0, latchStart = 0, obsValidatedUs = 0;
++    bool lost = false;
++    void drawShown() {}
++    uint64_t gpuLength = 0, latchStart = 0, obsValidatedUs = 0;
+     uint64_t pendingContentHash = 0, pendingFlipSubmitUs = 0;
+     uint32_t pendingObs5FrameId = 0, pendingFenceWaitUs = 0, lastFenceWaitUs = 0;
+     uint8_t pendingDigestFlags = 0;

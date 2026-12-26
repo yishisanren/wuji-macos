@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 20:52:53 +0800
+Subject: [PATCH] macOS: no mode is told before the refresh tick runs
+
+Its rate would not be the one the panel is at. The check compares two sources again when the older one has no answer yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp     | 3 ++-
+ Test/check-refresh-rates.py | 8 ++++++--
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 7864bcc30dd930a38689f6bae2d105a7226b7794..894b6ba673972a3bd28362e2e22019fc41f5a620 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -2636,7 +2636,8 @@ public:
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);const uint32_t id=*static_cast<uint32_t *>(argument);
+             uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
+             d->setProperty("DisplayWidth",width,32);d->setProperty("DisplayHeight",height,32);d->setProperty("DPTimingModeId",id,32);
+-            d->runAt(timingRate(id-(uint32_t)kDisplayTimingID));__atomic_store_n(&d->timingMode,id,__ATOMIC_RELEASE);return kIOReturnSuccess;
++            const unsigned hz=timingRate(id-(uint32_t)kDisplayTimingID);d->runAt(hz);
++            __atomic_store_n(&d->timingMode,d->vsyncHz==hz?id:0,__ATOMIC_RELEASE);return kIOReturnSuccess;   // before the tick runs there is no rate to tell
+         };
+         // This is the client's thread; the tick and the swaps are the work loop's. All of a mode at once, its number as well: two clients leave nothing half and
+         // half. Never an error for a mode of ours: QuartzCore aborts on one.
+diff --git a/Test/check-refresh-rates.py b/Test/check-refresh-rates.py
+index 840a1022e96e4d90155f965e289d6be264353afc..5f2f65fc58e732a2380006b106be62f6ed79dae8 100644
+--- a/Test/check-refresh-rates.py
++++ b/Test/check-refresh-rates.py
+@@ -15,8 +15,10 @@ def member(head):
+     return s[:s.index('\n    }\n') + 7].replace(' override', '')
+ 
+ heads = ['    static bool putNumber(', '    static bool putString(', '    static OSDictionary *point(', '    static bool putPoint(', '    bool publishDisplayAttributes(',
+-         '    uint32_t timingMode=', '    IOReturn getBlock(', '    IOReturn setDigitalOutMode(', '    bool getRefreshAttributes(']
++         '    IOReturn setDigitalOutMode(', '    bool getRefreshAttributes(']
+ new = '    static unsigned timingRate(' in text
++if '    uint32_t timingMode=' in text:
++    heads += ['    uint32_t timingMode=', '    IOReturn getBlock(']
+ if new:
+     heads += ['    static unsigned timingRate(', '    void runAt(']
+     first = text.index('static constexpr unsigned kDisplayRates')
+@@ -113,6 +115,7 @@ struct IOMobileFramebufferLegacy : OSObject {        // the family's slot 301: 1
+ struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
+     IOWorkLoop loop;
+     bool noLoop = false;
++#ifdef RATES
+     unsigned modeNow() {                            // as IOMobileFramebufferGetDigitalOutMode asks; 0: no answer
+         uint32_t w[12]; memset(w, 0x5a, sizeof w);
+         for (uint32_t other : {0u, 0x40u, 0x42u, 0x79u, 0x141u}) assert(getBlock(nullptr, other, 0, nullptr, 0, w, 44) == kIOReturnUnsupported);
+@@ -122,6 +125,7 @@ struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
+         assert(w[1] == 100 && !w[0]); for (unsigned i = 3; i < 11; ++i) assert(!w[i]);
+         return w[2];
+     }
++#endif
+     IOWorkLoop *getWorkLoop() {return noLoop ? nullptr : &loop;}
+     std::map<std::string, std::string> props;
+     bool setProperty(const char *k, OSObject *o) {props[k] = o->text(); return true;}
+@@ -197,7 +201,7 @@ int main() {
+         assert(!d.setDigitalOutMode(100, 1000) && d.vsyncHz == 120 && gRuns.size() == (gRates > 1));
+     }
+     gRates = 15;
+-    {NativeLegacyDisplay d; assert(!d.setDigitalOutMode(100, 1001) && gRuns.size() == 1 && !d.vsyncHz);         // no tick: nothing to change
++    {NativeLegacyDisplay d; assert(!d.setDigitalOutMode(100, 1001) && gRuns.size() == 1 && !d.vsyncHz && !d.modeNow()); d.startVsync(); assert(!d.modeNow() && !d.setDigitalOutMode(100, 1001) && d.modeNow() == 1001 && d.vsyncHz == 144); d.vsyncTimer = nullptr; d.vsyncHz = 0; gRuns.pop_back();         // no tick: nothing to change
+      d.noLoop = true; assert(!d.setDigitalOutMode(100, 1002) && d.props["DPTimingModeId"] == "1002:32");}   // nor a work loop yet
+     for (unsigned a = 0; a < 4; ++a) for (unsigned b = 0; b < 4; ++b) {   // two clients: all of it is the one's that gets the gate last
+         NativeLegacyDisplay d; d.startVsync();

@@ -1,0 +1,356 @@
+diff --git a/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c b/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+index c7215f8..95b8f0f 100644
+--- a/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++++ b/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+@@ -1756,16 +1756,21 @@ static u32 iris_vpu_enc_vpss_size(struct iris_inst *inst)
+ 	return hfi_buffer_vpss_enc(width, height, ds_enable, 0, 0);
+ }
+ 
+-static inline u32 size_dpb_opb(u32 height, u32 lcu_size)
++static inline u32 size_dpb_opb(u32 height, u32 lcu_size, bool ten_bit)
+ {
+ 	u32 max_tile_height = ((height + lcu_size - 1) / lcu_size) * lcu_size + 8;
+ 	u32 dpb_opb = 3 * ((max_tile_height >> 3) * DMA_ALIGNMENT);
+ 	u32 num_luma_chrome_plane = 2;
+ 
++	/* 10-bit output samples take two bytes */
++	if (ten_bit)
++		dpb_opb *= 2;
++
+ 	return ALIGN(dpb_opb, DMA_ALIGNMENT) * num_luma_chrome_plane;
+ }
+ 
+-static u32 hfi_vpu4x_vp9d_lb_size(u32 frame_width, u32 frame_height, u32 num_vpp_pipes)
++static u32 hfi_vpu4x_vp9d_lb_size(u32 frame_width, u32 frame_height, u32 num_vpp_pipes,
++				  bool ten_bit)
+ {
+ 	u32 vp9_top_lb, vp9_fe_left_lb, vp9_se_left_lb, dpb_opb, vp9d_qp, num_lcu_per_pipe;
+ 	u32 lcu_size = 64;
+@@ -1799,7 +1804,7 @@ static u32 hfi_vpu4x_vp9d_lb_size(u32 frame_width, u32 frame_height, u32 num_vpp
+ 
+ 	vp9_se_left_lb = ALIGN(size_vpxd_lb_se_left_ctrl(frame_width, frame_height),
+ 			       DMA_ALIGNMENT);
+-	dpb_opb = size_dpb_opb(frame_height, lcu_size);
++	dpb_opb = size_dpb_opb(frame_height, lcu_size, ten_bit);
+ 	vp9d_qp = ALIGN(size_vp9d_qp(frame_width, frame_height), DMA_ALIGNMENT);
+ 
+ 	return vp9_top_lb + vp9_fe_left_lb + (vp9_se_left_lb * num_vpp_pipes) +
+@@ -1807,17 +1812,66 @@ static u32 hfi_vpu4x_vp9d_lb_size(u32 frame_width, u32 frame_height, u32 num_vpp
+ }
+ 
+ static u32 hfi_vpu4x_buffer_line_vp9d(u32 frame_width, u32 frame_height, u32 _yuv_bufcount_min,
+-				      bool is_opb, u32 num_vpp_pipes)
++				      bool is_opb, u32 num_vpp_pipes, bool ten_bit)
+ {
+-	u32 lb_size = hfi_vpu4x_vp9d_lb_size(frame_width, frame_height, num_vpp_pipes);
++	u32 lb_size = hfi_vpu4x_vp9d_lb_size(frame_width, frame_height, num_vpp_pipes, ten_bit);
+ 	u32 dpb_obp_size = 0, lcu_size = 64;
+ 
+ 	if (is_opb)
+-		dpb_obp_size = size_dpb_opb(frame_height, lcu_size) * num_vpp_pipes;
++		dpb_obp_size = size_dpb_opb(frame_height, lcu_size, ten_bit) * num_vpp_pipes;
+ 
+ 	return lb_size + dpb_obp_size;
+ }
+ 
++static u32 hfi_vpu4x_buffer_line_h265d(u32 frame_width, u32 frame_height, bool is_opb,
++				       u32 num_vpp_pipes, bool ten_bit)
++{
++	u32 num_lcu_per_pipe, fe_left_lb, se_left_lb, vsp_left_lb, top_lb, qp_size,
++	    dpb_obp = 0, lcu_size = 16;
++
++	num_lcu_per_pipe = (DIV_ROUND_UP(frame_height, lcu_size) / num_vpp_pipes) +
++			   (DIV_ROUND_UP(frame_height, lcu_size) % num_vpp_pipes);
++
++	fe_left_lb = ALIGN((DMA_ALIGNMENT * num_lcu_per_pipe), DMA_ALIGNMENT) *
++				FE_LFT_CTRL_LINE_NUMBERS;
++	fe_left_lb += ALIGN((DMA_ALIGNMENT * 2 * num_lcu_per_pipe), DMA_ALIGNMENT) *
++				FE_LFT_DB_DATA_LINE_NUMBERS;
++	fe_left_lb += ALIGN((DMA_ALIGNMENT * num_lcu_per_pipe), DMA_ALIGNMENT);
++	fe_left_lb += ALIGN((DMA_ALIGNMENT * 2 * num_lcu_per_pipe), DMA_ALIGNMENT);
++	fe_left_lb += ALIGN((DMA_ALIGNMENT * 8 * num_lcu_per_pipe), DMA_ALIGNMENT) *
++				FE_LFT_LR_DATA_LINE_NUMBERS;
++
++	if (is_opb)
++		dpb_obp = size_dpb_opb(frame_height, lcu_size, ten_bit) * num_vpp_pipes;
++
++	se_left_lb = max_t(u32, (ALIGN(frame_height, BUFFER_ALIGNMENT_16_BYTES) >> 3) *
++				MAX_SE_NBR_CTRL_LCU16_LINE_BUFFER_SIZE,
++				max_t(u32, (ALIGN(frame_height, BUFFER_ALIGNMENT_32_BYTES) >> 3) *
++				MAX_SE_NBR_CTRL_LCU32_LINE_BUFFER_SIZE,
++				(ALIGN(frame_height, BUFFER_ALIGNMENT_64_BYTES) >> 3) *
++				MAX_SE_NBR_CTRL_LCU64_LINE_BUFFER_SIZE));
++
++	vsp_left_lb = ALIGN(DIV_ROUND_UP(frame_height, BUFFER_ALIGNMENT_64_BYTES) *
++				H265_NUM_TILE_ROW, DMA_ALIGNMENT);
++
++	top_lb = ALIGN((DMA_ALIGNMENT * DIV_ROUND_UP(frame_width, lcu_size)), DMA_ALIGNMENT) *
++				FE_TOP_CTRL_LINE_NUMBERS;
++	top_lb += ALIGN(DMA_ALIGNMENT * 2 * DIV_ROUND_UP(frame_width, lcu_size), DMA_ALIGNMENT) *
++				FE_TOP_DATA_LUMA_LINE_NUMBERS;
++	top_lb += ALIGN(DMA_ALIGNMENT * 2 * (DIV_ROUND_UP(frame_width, lcu_size) + 1),
++			DMA_ALIGNMENT) * FE_TOP_DATA_CHROMA_LINE_NUMBERS;
++	top_lb += ALIGN(ALIGN(frame_width, BUFFER_ALIGNMENT_64_BYTES) * 2, DMA_ALIGNMENT);
++	top_lb += ALIGN(ALIGN(frame_width, BUFFER_ALIGNMENT_64_BYTES) * 6, DMA_ALIGNMENT);
++	top_lb += size_h265d_lb_vsp_top(frame_width, frame_height);
++
++	qp_size = size_h265d_qp(frame_width, frame_height);
++
++	return ((ALIGN(dpb_obp, DMA_ALIGNMENT) + ALIGN(se_left_lb, DMA_ALIGNMENT) +
++		ALIGN(vsp_left_lb, DMA_ALIGNMENT)) * num_vpp_pipes) +
++		ALIGN(fe_left_lb, DMA_ALIGNMENT) + ALIGN(top_lb, DMA_ALIGNMENT) +
++		ALIGN(qp_size, DMA_ALIGNMENT);
++}
++
+ static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
+ {
+ 	u32 num_vpp_pipes = inst->core->iris_platform_data->num_vpp_pipe;
+@@ -1825,6 +1879,7 @@ static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
+ 	struct v4l2_format *f = inst->fmt_src;
+ 	u32 height = f->fmt.pix_mp.height;
+ 	u32 width = f->fmt.pix_mp.width;
++	bool ten_bit = iris_fmt_is_10bit(inst->fmt_dst->fmt.pix_mp.pixelformat);
+ 	bool is_opb = false;
+ 
+ 	if (iris_split_mode_enabled(inst))
+@@ -1833,10 +1888,11 @@ static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
+ 	if (inst->codec == V4L2_PIX_FMT_H264)
+ 		return hfi_buffer_line_h264d(width, height, is_opb, num_vpp_pipes);
+ 	else if (inst->codec == V4L2_PIX_FMT_HEVC)
+-		return hfi_buffer_line_h265d(width, height, is_opb, num_vpp_pipes);
++		return hfi_vpu4x_buffer_line_h265d(width, height, is_opb, num_vpp_pipes,
++						   ten_bit);
+ 	else if (inst->codec == V4L2_PIX_FMT_VP9)
+ 		return hfi_vpu4x_buffer_line_vp9d(width, height, out_min_count, is_opb,
+-						  num_vpp_pipes);
++						  num_vpp_pipes, ten_bit);
+ 	else if (inst->codec == V4L2_PIX_FMT_AV1)
+ 		return hfi_buffer_line_av1d(width, height, is_opb, num_vpp_pipes);
+ 
+diff --git a/include/QcomIrisSession.h b/include/QcomIrisSession.h
+index 51a140a..dd4bdb7 100644
+--- a/include/QcomIrisSession.h
++++ b/include/QcomIrisSession.h
+@@ -136,9 +136,12 @@ struct qcom_iris_session {
+     struct qcom_iris_subscription src_subcr, dst_subcr;
+     bool ipsc_properties_set, opsc_properties_set;
+     uint32_t fw_min_count, output_min_count;
++    uint32_t settings;               /* counts the stream's changes of all this: what was made for the last one is worth nothing */
+     struct qcom_iris_internal internal[QcomIrisInternalMax];
+     struct {uint32_t picture_type; bool data_corrupt, overflow, no_output;} frame_info;
+     bool responded;                  /* a waited-for response arrived */
++    bool refused;                    /* and it was a STOP's, and no success */
++    uint32_t awaited, awaited_port;  /* to which command: a STOP answered late is no CLOSE; for STOP, on which port */
+     uint32_t last_error;
+     uint8_t packet[4096];            /* the session's command buffer (inst_hfi_gen2->packet) */
+ };
+@@ -155,7 +158,8 @@ int qcom_iris_session_close(struct qcom_iris_session *);
+ int qcom_iris_decoder_set_format(struct qcom_iris_session *, uint32_t coded_width, uint32_t coded_height);
+ /* iris_vdec_streamon_input */
+ int qcom_iris_decoder_start_input(struct qcom_iris_session *);
+-/* iris_vdec_streamon_output: after the first settings change (or a resolution change), with the client's output size. */
++/* iris_vdec_streamon_output: after the first settings change (or a resolution change), with the client's output size. If they change
++ * again while it allocates it fails, and nothing of it has gone to the firmware: to be called again, with that change's size. */
+ int qcom_iris_decoder_start_output(struct qcom_iris_session *, uint32_t output_width, uint32_t output_height);
+ /* iris_vdec_stop_cmd (drain) and iris_vdec_start_cmd (resume after the drain's last buffer). */
+ int qcom_iris_decoder_drain(struct qcom_iris_session *);
+@@ -177,7 +181,8 @@ int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *);
+ int qcom_iris_session_queue_input(struct qcom_iris_session *, uint32_t index, uint64_t device_addr, uint32_t buffer_size,
+                                   uint32_t data_offset, uint32_t data_size, uint64_t timestamp, uint32_t hfi_flags);
+ int qcom_iris_session_queue_output(struct qcom_iris_session *, uint32_t index, uint64_t device_addr, uint32_t buffer_size);
+-/* iris_session_streamoff: STOP on a port, waiting for the firmware; the firmware hands every buffer of the port back first. */
++/* iris_session_streamoff: STOP on a port, waiting for the firmware; the firmware hands every buffer of the port back first. Not 0: it may
++ * still have them, and only qcom_iris_session_close() can tell. */
+ int qcom_iris_session_stop(struct qcom_iris_session *, bool input);
+ 
+ /* iris_hfi_gen2_handle_session_response for a validated message of this session. */
+diff --git a/shim/iris_instance.h b/shim/iris_instance.h
+index a7bcd21..fc43065 100644
+--- a/shim/iris_instance.h
++++ b/shim/iris_instance.h
+@@ -66,4 +66,6 @@ int iris_get_mbpf(struct iris_inst *inst);
+ bool iris_split_mode_enabled(struct iris_inst *inst);
+ bool is_rotation_90_or_270(struct iris_inst *inst);
+ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
++/* iris_utils.c; added for wuji, the calculator asks since patch 0289 (../PROVENANCE.md) */
++static __maybe_unused bool iris_fmt_is_10bit(u32 pixelformat) {return pixelformat == V4L2_PIX_FMT_P010 || pixelformat == V4L2_PIX_FMT_QC10C;}
+ #endif
+diff --git a/src/IrisHfi.c b/src/IrisHfi.c
+index 2c989f1..13b7230 100644
+--- a/src/IrisHfi.c
++++ b/src/IrisHfi.c
+@@ -10,12 +10,7 @@ _Static_assert(sizeof(struct qcom_iris_hfi_buffer) == 64, "iris_hfi_buffer");
+ static void copy_in(volatile uint8_t *to, const uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
+ static void copy_out(uint8_t *to, const volatile uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
+ static void zero(volatile uint8_t *p, size_t n) {for (size_t i = 0; i < n; ++i) p[i] = 0;}
+-static void barrier(void) {
+-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+-#if defined(__aarch64__)
+-    __asm__ volatile("dsb sy" ::: "memory");
+-#endif
+-}
++static void barrier(void) {__atomic_thread_fence(__ATOMIC_SEQ_CST); __asm__ volatile("dsb sy" ::: "memory");}
+ 
+ static volatile struct qcom_iris_queue_table *table(const struct qcom_iris_queues *q)
+ {
+@@ -188,7 +183,10 @@ const struct qcom_iris_hfi_packet *qcom_iris_hfi_next(const void *message, const
+     const uint8_t *start = (const uint8_t *)message + sizeof *h, *end = (const uint8_t *)message + h->size;
+     const uint8_t *at = previous ? (const uint8_t *)previous + previous->size : start;
+     if (!h->num_packets || at + sizeof(struct qcom_iris_hfi_packet) > end) return NULL;
+-    return (const struct qcom_iris_hfi_packet *)at;
++    /* qcom_iris_hfi_valid has seen num_packets of them; there may be more bytes than that */
++    const struct qcom_iris_hfi_packet *p = (const struct qcom_iris_hfi_packet *)at;
++    if (p->size < sizeof *p || (p->size & 3) || p->size > (size_t)(end - at)) return NULL;
++    return p;
+ }
+ 
+ bool qcom_iris_hfi_payload_valid(const struct qcom_iris_hfi_packet *p)
+@@ -197,8 +195,8 @@ bool qcom_iris_hfi_payload_valid(const struct qcom_iris_hfi_packet *p)
+     switch (p->payload_info) {
+     case HFI_PAYLOAD_U32: case HFI_PAYLOAD_S32: case HFI_PAYLOAD_Q16: case HFI_PAYLOAD_U32_ENUM: case HFI_PAYLOAD_32_PACKED: need = 4; break;
+     case HFI_PAYLOAD_U64: case HFI_PAYLOAD_S64: case HFI_PAYLOAD_64_PACKED: need = 8; break;
+-    case HFI_PAYLOAD_STRUCTURE: if (p->type == HFI_CMD_BUFFER) need = sizeof(struct qcom_iris_hfi_buffer); break;
+     default: break;
+     }
++    if (p->type == HFI_CMD_BUFFER && p->payload_info != HFI_PAYLOAD_NONE) need = sizeof(struct qcom_iris_hfi_buffer);   /* whatever it calls it */
+     return p->size >= sizeof *p + need;
+ }
+diff --git a/src/IrisSession.c b/src/IrisSession.c
+index 1825517..d149826 100644
+--- a/src/IrisSession.c
++++ b/src/IrisSession.c
+@@ -7,6 +7,7 @@
+ #define ETIMEDOUT_ 60
+ #define ENOMEM_ 12
+ #define ENOSPC_ 28
++#define EAGAIN_ 35
+ #define ALIGN_UP(x, a) (((x) + (a) - 1) / (a) * (a))
+ #define HW_RESPONSE_TIMEOUT_MS 1000
+ #define BITRATE_MAX 245000000
+@@ -494,6 +495,7 @@ static int create_internal(struct qcom_iris_session *s, uint32_t type)
+ {
+     const struct qcom_iris_buffer_query q = query(s);
+     const uint32_t size = qcom_iris_buffer_size(&q, (enum qcom_iris_buffer)type), count = qcom_iris_buffer_count(&q, (enum qcom_iris_buffer)type);
++    const uint32_t settings = s->settings;
+     if (!size) return 0;
+     for (uint32_t i = 0; i < count; ++i) {
+         struct qcom_iris_internal *b = NULL;
+@@ -502,6 +504,9 @@ static int create_internal(struct qcom_iris_session *s, uint32_t type)
+         const int made = s->ops->allocate(s->ops->context, size, &b->device_addr, &b->handle);
+         if (made) return made < 0 ? made : -ENOMEM_;   /* the platform's own reason where it gives one */
+         b->type = type; b->index = i; b->size = size; b->queued = false; b->pending_release = false;
++        /* Only while it allocates may the platform let go of its lock and a message be read: asked here, it is known for every command
++         * that follows up to the next allocation. */
++        if (s->settings != settings) return -EAGAIN_;
+     }
+     return 0;
+ }
+@@ -819,7 +824,7 @@ int qcom_iris_session_close(struct qcom_iris_session *s)
+ {
+     int r = 0;
+     if (s->state != QcomIrisDeinit) {
+-        s->responded = false;
++        s->responded = false; s->awaited = HFI_CMD_CLOSE;
+         r = command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
+                     HFI_PORT_NONE, HFI_PAYLOAD_NONE, NULL, 0);
+         if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
+@@ -878,20 +883,24 @@ int qcom_iris_decoder_start_output(struct qcom_iris_session *s, uint32_t output_
+     if (r) return r;
+     destroy_unqueued(s, dec_output_internal, COUNT(dec_output_internal));
+     r = create_internal(s, QcomIrisBufDpb);
+-    if (r) return r;
+     const bool first_ipsc = s->sub_state & QcomIrisSubFirstIpsc;
+     const bool drain_active = (s->sub_state & QcomIrisSubDrain) && (s->sub_state & QcomIrisSubDrainLast);
+     const bool drc_active = (s->sub_state & QcomIrisSubDrc) && (s->sub_state & QcomIrisSubDrcLast);
+     uint32_t clear = 0;
+     if (drc_active) clear = QcomIrisSubDrc | QcomIrisSubDrcLast;
+     else if (drain_active) clear = QcomIrisSubDrain | QcomIrisSubDrainLast;
+-    if (first_ipsc || drc_active) {
+-        /* iris_alloc_and_queue_input_int_bufs at the stream's size, then stage and pipe */
+-        const uint32_t *in_types = NULL;
+-        unsigned in_n = 0;
+-        dec_input_bufs(s, &in_types, &in_n);
+-        for (unsigned t = 0; t < in_n; ++t) {r = release_internal(s, in_types[t]); if (r) return r;}
+-        for (unsigned t = 0; t < in_n; ++t) {r = create_internal(s, in_types[t]); if (r) return r;}
++    const uint32_t *in_types = NULL;
++    unsigned in_n = 0;
++    if (first_ipsc || drc_active) dec_input_bufs(s, &in_types, &in_n);
++    /* iris_alloc_and_queue_input_int_bufs at the stream's size, then stage and pipe */
++    for (unsigned t = 0; !r && t < in_n; ++t) r = release_internal(s, in_types[t]);
++    for (unsigned t = 0; !r && t < in_n; ++t) r = create_internal(s, in_types[t]);
++    if (r) {        /* what the firmware has not been given goes back at once: the next attempt makes its own */
++        destroy_unqueued(s, dec_output_internal, COUNT(dec_output_internal));
++        destroy_unqueued(s, in_types, in_n);
++        return r;
++    }
++    if (in_n) {
+         for (unsigned t = 0; t < in_n; ++t) {r = queue_internal(s, in_types[t]); if (r) return r;}
+         (void)apply_setter(s, QcomIrisCapStage);
+         (void)apply_setter(s, QcomIrisCapPipe);
+@@ -1024,7 +1033,7 @@ int qcom_iris_session_queue_output(struct qcom_iris_session *s, uint32_t index,
+ int qcom_iris_session_stop(struct qcom_iris_session *s, bool input)
+ {
+     if (input ? !input_streaming(s) : !output_streaming(s)) return -EINVAL_;
+-    s->responded = false;
++    s->responded = s->refused = false; s->awaited = HFI_CMD_STOP; s->awaited_port = port_of(s, input);
+     int r = command(s, HFI_CMD_STOP, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
+                     port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
+     if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
+@@ -1035,6 +1044,7 @@ int qcom_iris_session_stop(struct qcom_iris_session *s, bool input)
+         s->state = QcomIrisError;
+         return r;
+     }
++    if (s->refused) {s->state = QcomIrisError; return -EINVAL_;}   /* it does answer: CLOSE is the caller's, with an answer awaited */
+     streamoff(s, input);
+     return 0;
+ }
+@@ -1045,6 +1055,8 @@ static void fail(struct qcom_iris_session *s, uint32_t code)
+     if (s->state == QcomIrisError) return;   /* reported once */
+     s->state = QcomIrisError;
+     s->last_error = code;
++    /* It may leave a STOP that is under way without an answer. CLOSE decides then, as when this is read before the STOP is sent. */
++    if (s->awaited == HFI_CMD_STOP) s->responded = s->refused = true;
+     if (s->ops->failed) s->ops->failed(s->ops->context, s, code);
+ }
+ void qcom_iris_session_fail(struct qcom_iris_session *s, uint32_t code)
+@@ -1120,6 +1132,7 @@ static void settings_change(struct qcom_iris_session *s)
+ {
+     const struct qcom_iris_subscription *p = &s->src_subcr;
+     const uint32_t width = (p->bitstream_resolution & HFI_BITMASK_BITSTREAM_WIDTH) >> 16, height = p->bitstream_resolution & HFI_BITMASK_BITSTREAM_HEIGHT;
++    s->settings++;
+     s->src_width = width;
+     s->src_height = height;
+     s->dst_width = ALIGN_UP(width, 128u);
+@@ -1204,23 +1217,24 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
+     switch (p->type) {
+     case HFI_CMD_CLOSE:
+         if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) s->state = QcomIrisError;
+-        s->responded = true;
++        s->responded |= s->awaited == p->type;
+         if (s->ops->signal) s->ops->signal(s->ops->context, s);
+         break;
+     case HFI_CMD_STOP:
+-        /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
+-        if (p->port == HFI_PORT_RAW) change_sub_state(s, 0, QcomIrisSubOutputPause);
+-        else if (p->port == HFI_PORT_BITSTREAM) change_sub_state(s, 0, QcomIrisSubInputPause);
++        /* Unlike Linux: only the answer for the port that is being stopped is one, and only a success says that its buffers are back. */
++        if (s->awaited != p->type || p->port != s->awaited_port) break;
+         s->responded = true;
++        s->refused |= (p->flags & (HFI_FW_FLAGS_SUCCESS | HFI_FW_FLAGS_SESSION_ERROR)) != HFI_FW_FLAGS_SUCCESS;
++        /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
++        if (!s->refused) change_sub_state(s, 0, p->port == HFI_PORT_RAW ? QcomIrisSubOutputPause : QcomIrisSubInputPause);
+         if (s->ops->signal) s->ops->signal(s->ops->context, s);
+         break;
+     case HFI_CMD_BUFFER: handle_buffer(s, p); break;
+     case HFI_CMD_SETTINGS_CHANGE:
+         if (p->port != HFI_PORT_BITSTREAM || s->encoder) break;
+-        if (s->sub_state & QcomIrisSubDrc) break;
+-        /* iris_inst_sub_state_change_drc */
+-        if (s->state == QcomIrisInputStreaming || s->state == QcomIrisInit) change_sub_state(s, 0, QcomIrisSubFirstIpsc | QcomIrisSubInputPause);
+-        else change_sub_state(s, 0, QcomIrisSubDrc | QcomIrisSubInputPause);
++        /* iris_inst_sub_state_change_drc. Linux refuses a change before the buffers for the last one are there; here the new one counts. */
++        if (!(s->sub_state & QcomIrisSubDrc))
++            change_sub_state(s, 0, (s->state == QcomIrisInputStreaming || s->state == QcomIrisInit ? QcomIrisSubFirstIpsc : QcomIrisSubDrc) | QcomIrisSubInputPause);
+         settings_change(s);
+         break;
+     case HFI_CMD_DRAIN:

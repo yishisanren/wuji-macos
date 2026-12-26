@@ -1,0 +1,3 @@
+(version 1)
+(allow default)
+(deny iokit-open* (iokit-registry-entry-class-prefix "AGX") (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "AGXSharedUserClient"))

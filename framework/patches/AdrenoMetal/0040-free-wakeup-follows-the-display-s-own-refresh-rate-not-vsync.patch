@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Fri, 25 Dec 2026 12:56:03 +0800
+Subject: [PATCH] free wakeup follows the display's own refresh rate, not
+ vsync= at start
+
+With the refresh fixed at 8.33 ms the server put off every update at 144 Hz to 120 a second; without the whole thing (image 198)
+window dragging fell from 164 to 120 at 165 Hz and from 120 to 107 at 120 Hz.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeAdrenoMetalPlugin.mm | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 5fb9113830eb83f1cea64aee4424fdb3ea924289..d261959dee096e781f06211c78675921fa2b5ceb 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -990,7 +990,9 @@ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
+ // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
+ // not at a VBL. SkyLight adds its updater delay (0.5 ms) and updates at once only when the last update is more than 1.25 frames before
+ // the answer, so before the due time the answer is the due time less that delay, after it the least time 1.25 frames past the last
+-// start. Without an update in the last second the grid's answer stands. The refresh is vsync='s (120 by default).
++// start. Without an update in the last second the grid's answer stands. The refresh is the display's own at that moment
++// (-minimumFrameTime, which nextWakeupTime itself adds to the last VBL), so it follows the rate chosen in System Settings; vsync='s
++// (120 by default) stands in for an answer that cannot be one.
+ // DroidVM: a heavy window drag from 60 to 96 frames a second.
+ static std::atomic<uint64_t> gUpdateBegan{0}, gLastAsk{0};
+ static double hostSeconds(uint64_t t) {
+@@ -1013,17 +1015,21 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+             const int value = atoi(at + 6);
+             if (value >= 30 && value <= 240) hz = (unsigned)value;
+         }
+-    const double refresh = 1.0 / hz;
++    const double fixed = 1.0 / hz;
+     Class display = objc_getClass("CAWindowServerDisplay");
+-    static SEL wakeSel = sel_registerName("nextWakeupTime"), beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
++    static SEL wakeSel = sel_registerName("nextWakeupTime"), beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"),
++               frameSel = sel_registerName("minimumFrameTime");
+     Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
+     Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
+-    if (!wake || !begin || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4) {
++    Method frame = display ? class_getInstanceMethod(display, frameSel) : nullptr;
++    if (!wake || !begin || !frame || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4 ||
++        method_getTypeEncoding(frame)[0] != 'Q') {
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: CAWindowServerDisplay lacks %{public}s",
+-               !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
++               !wake ? "nextWakeupTime" : !begin ? "beginExternalUpdate:usingSoftwareRenderer:" : "minimumFrameTime, or one of the three has changed");
+         return;
+     }
+     static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
++    static auto frameTime = reinterpret_cast<uint64_t (*)(id, SEL)>(method_getImplementation(frame));
+     static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+     method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id self, void *update, uint64_t software) {
+         // The update's start is SkyLight's last ask before it, where its update callback began.
+@@ -1038,10 +1044,15 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+         if (grid <= 0 || !began) return grid;
+         const double now = hostSeconds(mach_absolute_time()), start = hostSeconds(began);
+         if (now - start > 1.0) return grid;
++        const double own = hostSeconds(frameTime(self, frameSel)), refresh = own > 1.0 / 250 && own < 1.0 / 20 ? own : fixed;
++        static std::atomic<unsigned> told{0}, lines{0};       // the first 16 changes go to the log
++        const unsigned us = (unsigned)(refresh * 1e6);
++        if (told.exchange(us, std::memory_order_relaxed) != us && lines.fetch_add(1, std::memory_order_relaxed) < 16)
++            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: a refresh is %.2f ms%{public}s", refresh * 1e3, refresh == own ? "" : " (vsync=)");
+         const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
+         if (now < due) return due < grid ? due : grid;
+         return now > ahead ? now : ahead;
+     }));
+-    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup on (%.2f ms)", refresh * 1e3);
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup on, at the display's own rate (else %.2f ms)", fixed * 1e3);
+ }
+ #endif

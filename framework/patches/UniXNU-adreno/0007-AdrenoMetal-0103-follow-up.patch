@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:16:54 +0800
+Subject: [PATCH] AdrenoMetal: 0103 follow-up
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index e0723abd8fa64f39ec18ed0415ff6f1443fee389..ce9de53a00d0b6b46b41c18bd898b43eaa47237e 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit e0723abd8fa64f39ec18ed0415ff6f1443fee389
++Subproject commit ce9de53a00d0b6b46b41c18bd898b43eaa47237e

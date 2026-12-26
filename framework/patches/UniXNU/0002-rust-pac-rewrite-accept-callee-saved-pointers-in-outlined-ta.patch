@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:34:49 +0800
+Subject: [PATCH] rust-pac-rewrite: accept callee-saved pointers in outlined
+ tail calls
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ scripts/rust-pac-rewrite.py      | 3 ++-
+ scripts/test-rust-pac-rewrite.py | 1 +
+ 2 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/rust-pac-rewrite.py b/scripts/rust-pac-rewrite.py
+index 04ab2438da103fe7462ddab82760776449a0cad3..ea775863657682a509275c5c3bb74904ee7f968d 100755
+--- a/scripts/rust-pac-rewrite.py
++++ b/scripts/rust-pac-rewrite.py
+@@ -441,7 +441,8 @@ def verify_tail_call_br(
+     if cur < sym_start:
+         if 0 <= tracked <= 7:
+             return 'leaf_arg'
+-        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
++        # The caller sets the pointer up before entering the outlined body, so callee-saved x19..x28 are valid too.
++        if 'OUTLINED_FUNCTION_' in sym_name and (0 <= tracked <= 17 or 19 <= tracked <= 28):
+             return 'outlined_tail_call'
+     return None
+ 
+diff --git a/scripts/test-rust-pac-rewrite.py b/scripts/test-rust-pac-rewrite.py
+index 2c484ea47410ba37a0fa03cd606c134114d0acee..79970602943b845c4dea8000743f0f6517c84c97 100755
+--- a/scripts/test-rust-pac-rewrite.py
++++ b/scripts/test-rust-pac-rewrite.py
+@@ -127,6 +127,7 @@ for label, tc_insns, sname in [
+     ('bl_ret', [enc_bl(base, base + 0x100), enc_mov_x(1, 0), enc_br(1)], '_tc_bl'),
+     ('leaf_arg', [enc_br(0)], '_tc_leaf'),
+     ('outlined', [enc_mov_x(0, 21), enc_br(8)], '_OUTLINED_FUNCTION_1'),
++    ('outlined_callee_saved', [enc_mov_x(0, 25), enc_br(23)], '_OUTLINED_FUNCTION_38'),
+ ]:
+     buf, syms, secs = make_env(tc_insns, sym_name=sname)
+     c = mod.rewrite_image_bytes(buf, syms, {1}, 0x1000, 0x3000, 0, 0, secs)

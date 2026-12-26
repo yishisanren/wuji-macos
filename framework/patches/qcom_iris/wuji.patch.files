@@ -1,0 +1,13 @@
+LICENSE
+deps/linux/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+deps/linux/drivers/media/platform/qcom/iris/iris_hfi_gen2_defines.h
+deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.h
+include/QcomIrisBuffers.h
+include/QcomIrisHfi.h
+include/QcomIrisSession.h
+shim/iris_instance.h
+shim/linux/types.h
+src/IrisBuffers.c
+src/IrisHfi.c
+src/IrisSession.c

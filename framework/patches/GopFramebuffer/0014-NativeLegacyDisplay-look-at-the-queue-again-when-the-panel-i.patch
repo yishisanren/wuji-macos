@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 13:25:44 +0800
+Subject: [PATCH] NativeLegacyDisplay: look at the queue again when the panel
+ is not to be dark any more
+
+The one second try of a head that could not be drawn is left out while the panel is to go dark. Nothing made up for it: with no new submission the old
+picture, or none, stayed on the lit panel. pushLater() has the work loop look at the queue again, through the timer of the second try, which asks first
+whether the panel is to be dark after all. Power state 1 calls it, and UniXNU for macOS's backlight and after the machine's sleep
+(native_legacy_queue_push). With nothing that waits it changes nothing. free() lets go of the timer now, not stop(): the call comes from any thread.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 4f6d37953c77a6d319ed8e84e7f17ac7d42cf7cc..5872201124bd86f33db94cc1762e49ea4628088d 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1439,7 +1439,7 @@ public:
+         };
+         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+     }
+-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
++    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(retryTimer);OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+     void stop(IOService *provider) override {
+         stopVsync();
+         // The timer and cancellation must take ownership of a request on the same work loop.
+@@ -1476,7 +1476,7 @@ public:
+         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
+         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+-        if(retryTimer){retryTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(retryTimer);OSSafeReleaseNULL(retryTimer);}
++        if(retryTimer){retryTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(retryTimer);}   // pushLater() may have it in hand: free() lets go of it
+         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         directOn=false;gPanelBlanked=false;
+@@ -1559,7 +1559,7 @@ public:
+         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+         if(status==kIOReturnSuccess) {
+             if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
+-            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
++            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);pushLater();}
+         }
+         native_legacy_pm_observed(4,status,ordinal);return status;
+     }
+@@ -1625,9 +1625,11 @@ public:
+         t->retried=true;retryTimer->setTimeoutUS(4000);
+     }
+     static void retryFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->retryTick();}
+-    // Not once the panel is to go dark, or the machine to sleep: drawing a frame wakes the panel, and an old one has no say in that. The next
+-    // submission goes on with the queue.
++    // Not once the panel is to go dark, or the machine to sleep: drawing a frame wakes the panel, and an old one has no say in that. pushLater()
++    // goes on with the queue when that is over, or the next submission.
+     void retryTick() {if(!&sheng_display_standby_off_wanted || !sheng_display_standby_off_wanted())kickSwapQueue();}
++    // The panel is not to be dark any more. From any thread, with any lock: it only sets the timer, and retryTick() looks again whether that still holds.
++    void pushLater() {if(retryTimer)retryTimer->setTimeoutUS(1);}
+     bool ready() const {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         return enabled==1 && logicalPM && bootMapping && primary;
+@@ -2479,3 +2481,4 @@ extern "C" void native_legacy_direct_snapshot(void) {
+ }
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+ extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
++extern "C" void native_legacy_queue_push(void *display) {if(display)static_cast<NativeLegacyDisplay *>(display)->pushLater();}

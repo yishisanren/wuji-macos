@@ -1,0 +1,95 @@
+diff --git a/fixtures/fileset-24A446-symbols.json b/fixtures/fileset-24A446-symbols.json
+index bcc5ee9..2569b9f 100644
+--- a/fixtures/fileset-24A446-symbols.json
++++ b/fixtures/fileset-24A446-symbols.json
+@@ -1271,6 +1271,90 @@
+       "native_symbol": "_gPESerialBaud",
+       "addend": 0,
+       "evidence": "32-bit global holding -1 in the original image. IOSerialFamily reads it when it sets a new tty up, takes 9600 when it is -1 and stores the result in t_ispeed and t_ospeed. Source pexpert/gen/pe_gen.c int32_t gPESerialBaud = -1, exported in config/Unsupported.exports; the kernel itself has no reader in the original image."
++    },
++    {
++      "original": "0xfffffe000b890c30",
++      "native_symbol": "_vnop_compound_open_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_compound_open\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890c70",
++      "native_symbol": "_vnop_exchange_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_exchange\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890cb0",
++      "native_symbol": "_vnop_mmap_check_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_mmap_check\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890cf0",
++      "native_symbol": "_vnop_compound_remove_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_compound_remove\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890d30",
++      "native_symbol": "_vnop_renamex_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_renamex\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890d70",
++      "native_symbol": "_vnop_compound_rename_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_compound_rename\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890db0",
++      "native_symbol": "_vnop_compound_mkdir_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_compound_mkdir\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890df0",
++      "native_symbol": "_vnop_compound_rmdir_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_compound_rmdir\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890e30",
++      "native_symbol": "_vnop_readdirattr_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_readdirattr\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890e70",
++      "native_symbol": "_vnop_getattrlistbulk_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_getattrlistbulk\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890eb0",
++      "native_symbol": "_vnop_allocate_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_allocate\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890ef0",
++      "native_symbol": "_vnop_clonefile_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_clonefile\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890f30",
++      "native_symbol": "_vnop_setxattr_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_setxattr\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
++    },
++    {
++      "original": "0xfffffe000b890f70",
++      "native_symbol": "_vnop_removexattr_desc",
++      "addend": 0,
++      "evidence": "struct vnodeop_desc whose vdesc_name (+0x8) is \"vnop_removexattr\" in the original image. Source: bsd/vfs/vnode_if.c, exported in config/Private.exports or BSDKernel.exports; APFS names it in its vnodeopv entries."
+     }
+   ],
+   "sites": [

@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:52:40 +0800
+Subject: [PATCH] runtime: render into a pass that lacks an attachment the
+ pipeline names (0102)
+
+0101 again, with the formats as numbers: vk::Format has no Debug in this build.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...0101-runtime-tell-attachment-formats.patch |  18 +--
+ .../0102-runtime-unused-attachments.patch     | 120 ++++++++++++++++++
+ 2 files changed, 129 insertions(+), 9 deletions(-)
+ create mode 100644 bridge/patches/0102-runtime-unused-attachments.patch
+
+diff --git a/bridge/patches/0101-runtime-tell-attachment-formats.patch b/bridge/patches/0101-runtime-tell-attachment-formats.patch
+index 6bd154e3fd768936d46bddb7cd3f2eeb53569bdb..bed6efc0122a1709abc45eac6ed8244661d580bb 100644
+--- a/bridge/patches/0101-runtime-tell-attachment-formats.patch
++++ b/bridge/patches/0101-runtime-tell-attachment-formats.patch
+@@ -1,10 +1,10 @@
+ Name the formats a refused draw found apart
+ 
+ `DrawKind::AttachmentFormats` names neither the pipeline's formats nor the pass's, so a frontend's
+-log cannot tell which one differs. The first four such draws of a process print both.
++log cannot tell which one differs. The first four such draws of a process print both, as `VkFormat` numbers.
+ 
+ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+-index 23adc98..e66795f 100644
++index 23adc98..338b5f9 100644
+ --- a/crates/metal2vulkan-runtime/src/render.rs
+ +++ b/crates/metal2vulkan-runtime/src/render.rs
+ @@ -1386,6 +1386,31 @@ impl RenderCompiled {
+@@ -12,7 +12,7 @@ index 23adc98..e66795f 100644
+      }
+  
+ +    /// Prints what [`renders_into`](Self::renders_into) found apart, for the process's first four
+-+    /// draws refused by it: the error names no format.
+++    /// draws refused by it, as `VkFormat` numbers: the error names no format.
+ +    #[cold]
+ +    pub(crate) fn tell_formats(&self, pass: &Pass) {
+ +        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+@@ -20,19 +20,19 @@ index 23adc98..e66795f 100644
+ +            return;
+ +        }
+ +        let fixed = &self.fixed;
+-+        let format = |t: &crate::pass::Target| (t.attachment.format, t.attachment.extent);
+++        let format = |t: &crate::pass::Target| (t.attachment.format.as_raw(), t.attachment.extent);
+ +        eprintln!(
+ +            "metal2vulkan: pipeline {:?} depth {:?} stencil {:?} samples {:?} discard {} drawn in \
+ +             a pass of {:?} depth {:?} stencil {:?} samples {:?}",
+-+            fixed.colors,
+-+            fixed.depth,
+-+            fixed.stencil,
+-+            fixed.samples,
+++            fixed.colors.iter().map(|f| f.as_raw()).collect::<Vec<_>>(),
+++            fixed.depth.as_raw(),
+++            fixed.stencil.as_raw(),
+++            fixed.samples.as_raw(),
+ +            fixed.discard,
+ +            pass.colors.iter().map(|t| t.as_ref().map(format)).collect::<Vec<_>>(),
+ +            pass.depth.as_ref().map(format),
+ +            pass.stencil.as_ref().map(format),
+-+            pass.samples,
+++            pass.samples.as_raw(),
+ +        );
+ +    }
+ +
+diff --git a/bridge/patches/0102-runtime-unused-attachments.patch b/bridge/patches/0102-runtime-unused-attachments.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..487845fde396ca3558c618e92c56255f26499156
+--- /dev/null
++++ b/bridge/patches/0102-runtime-unused-attachments.patch
+@@ -0,0 +1,120 @@
++Render into a pass that lacks an attachment the pipeline names
++
++Metal draws a pipeline whose descriptor names a stencil (or depth, or colour) format into a pass
++without that attachment. The runtime refused every such draw as `DrawKind::AttachmentFormats`:
++a third-party keyboard's settings window fills its text atlas (R8, no stencil) with a pipeline that names S8_UINT,
++so the atlas stayed empty and its text was missing. `VK_EXT_dynamic_rendering_unused_attachments`
++allows exactly that; it is enabled where the device lists it with its feature. A pass with an
++attachment the pipeline does not name, and two different formats, stay refused.
++
++diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
++index ae71f19..2a5a315 100644
++--- a/crates/metal2vulkan-runtime/src/device.rs
+++++ b/crates/metal2vulkan-runtime/src/device.rs
++@@ -322,6 +322,9 @@ pub(crate) struct Core {
++     /// OPT-FB-INPASS: `VK_KHR_dynamic_rendering_local_read` enabled with `METAL2VULKAN_FB_INPASS=1`,
++     /// allowing in-pass BY_REGION feedback barriers and lazy `vkCmdBeginRendering`.
++     pub(crate) fb_inpass: bool,
+++    /// `VK_EXT_dynamic_rendering_unused_attachments` enabled: a pipeline renders into a pass that
+++    /// lacks an attachment whose format it names (`RenderCompiled::renders_into`).
+++    pub(crate) unused_attachments: bool,
++     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
++     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
++     pub(crate) fault: Option<ash::ext::device_fault::Device>,
++@@ -785,6 +788,25 @@ impl Device {
++         }
++         let fb_inpass = enable_fb_inpass
++             || (capabilities.feedback_loop && fb_inpass_allowed && local_read_already);
+++        // Metal draws a pipeline that names an attachment format into a pass without that
+++        // attachment; Vulkan does with this feature, enabled wherever the device offers it. A
+++        // consumer that asked for the extension itself chose its features, so it is left alone.
+++        let unused_ext = ash::ext::dynamic_rendering_unused_attachments::NAME;
+++        let mut unused_feature =
+++            vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+++        if (listed.iter()).any(|prop| prop.extension_name_as_c_str() == Ok(unused_ext))
+++            && !extensions.iter().any(|name| name.as_c_str() == unused_ext)
+++        {
+++            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut unused_feature);
+++            // SAFETY: `raw` is a Vulkan 1.3 physical device that lists `unused_ext`.
+++            unsafe { vk_instance.get_physical_device_features2(raw, &mut query) };
+++            unused_feature.p_next = std::ptr::null_mut();
+++        }
+++        let unused_attachments = unused_feature.dynamic_rendering_unused_attachments == vk::TRUE;
+++        if unused_attachments {
+++            extensions.push(unused_ext.to_owned());
+++            features = features.push_next(&mut unused_feature);
+++        }
++         let pointers: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
++         let mut info = vk::DeviceCreateInfo::default()
++             .queue_create_infos(std::slice::from_ref(&queue_info))
++@@ -989,6 +1011,7 @@ impl Device {
++             feedback_loop: capabilities.feedback_loop,
++             feedback_loop_dynamic,
++             fb_inpass,
+++            unused_attachments,
++             fault,
++             indirect,
++             attachment_reads: capabilities.attachment_reads,
++diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
++index 338b5f9..e8e9dc7 100644
++--- a/crates/metal2vulkan-runtime/src/render.rs
+++++ b/crates/metal2vulkan-runtime/src/render.rs
++@@ -1373,16 +1373,16 @@ impl RenderCompiled {
++     /// Whether the content's `VkPipeline`s render into `pass`'s attachments: its colour formats are
++     /// the pass's colour attachments', by index, an absent one where the pass has none, its
++     /// depth and stencil formats the pass's depth and stencil attachments', or none without one,
++-    /// and its raster sample count the attachments'.
+++    /// and its raster sample count the attachments'. With `Core::unused_attachments` the pass may
+++    /// lack an attachment whose format the content names, as Metal's may: writes to it go nowhere.
++     pub(crate) fn renders_into(&self, pass: &Pass) -> bool {
++         let fixed = &self.fixed;
++-        let format = |t: Option<&crate::pass::Target>| {
++-            t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
++-        };
+++        let format = |t: Option<&crate::pass::Target>| t.map(|t| t.attachment.format);
+++        let into = |named, format| takes(named, format, self.core.unused_attachments);
++         fixed.colors.len() == pass.colors.len()
++-            && (fixed.colors.iter().zip(&pass.colors)).all(|(&f, t)| f == format(t.as_ref()))
++-            && fixed.depth == format(pass.depth.as_ref())
++-            && fixed.stencil == format(pass.stencil.as_ref())
+++            && (fixed.colors.iter().zip(&pass.colors)).all(|(&f, t)| into(f, format(t.as_ref())))
+++            && into(fixed.depth, format(pass.depth.as_ref()))
+++            && into(fixed.stencil, format(pass.stencil.as_ref()))
++             && fixed.samples == pass.samples
++     }
++ 
++@@ -1527,6 +1527,13 @@ impl RenderCompiled {
++     }
++ }
++ 
+++/// Whether a pipeline naming the format `named` for an attachment renders into a pass whose
+++/// attachment there has `format`, `None` where the pass has none. `unused`: the pipeline may name
+++/// the format of an attachment the pass lacks (`Core::unused_attachments`).
+++fn takes(named: vk::Format, format: Option<vk::Format>, unused: bool) -> bool {
+++    format.map_or(unused || named == vk::Format::UNDEFINED, |f| f == named)
+++}
+++
++ /// Gives `stages`' modules to the reaper: a creation that failed after making them.
++ fn release(core: &Core, stages: &[Module]) {
++     for stage in stages {
++@@ -1723,3 +1730,20 @@ pub(crate) fn feedback_pipeline_flags(
++         _ => vk::PipelineCreateFlags::empty(),
++     }
++ }
+++
+++#[cfg(test)]
+++mod attachment_format_tests {
+++    use super::takes;
+++    use ash::vk::Format as F;
+++
+++    #[test]
+++    fn a_pass_may_lack_an_attachment_but_not_differ_in_one() {
+++        for unused in [false, true] {
+++            assert!(takes(F::S8_UINT, Some(F::S8_UINT), unused));
+++            assert!(takes(F::UNDEFINED, None, unused));
+++            assert!(!takes(F::S8_UINT, Some(F::D32_SFLOAT_S8_UINT), unused));
+++            assert!(!takes(F::UNDEFINED, Some(F::S8_UINT), unused));
+++            assert_eq!(takes(F::S8_UINT, None, unused), unused);
+++        }
+++    }
+++}

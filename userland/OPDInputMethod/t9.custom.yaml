@@ -1,0 +1,25 @@
+# Over rime-ice's t9. No emoji among the candidates; all candidates the keyboard can show in one page.
+patch:
+  engine/processors/@before 0: lua_processor@*nine_start
+  engine/filters:
+    - lua_filter@*nine_preedit
+    - simplifier@traditionalize
+    - uniquifier
+  menu/page_size: 100
+  punctuator/half_shape:   # what stands on the key is what comes out
+    ",": "，"
+    ".": "。"
+    "/": "、"
+    "?": "？"
+    "!": "！"
+    ";": "；"
+    ":": "："
+    "(": "（"
+    ")": "）"
+    "[": "【"
+    "]": "】"
+    "<": "《"
+    ">": "》"
+    "$": "¥"
+    "'": { pair: ["‘", "’"] }
+    '"': { pair: ["“", "”"] }

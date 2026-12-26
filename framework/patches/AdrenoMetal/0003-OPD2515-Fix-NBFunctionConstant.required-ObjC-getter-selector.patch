@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GuangYiDing <not-shown@invalid>
+Date: Fri, 18 Dec 2026 02:09:28 -0800
+Subject: [PATCH] OPD2515: Fix NBFunctionConstant.required ObjC getter selector
+ (required vs isRequired).
+
+Apple's Metal.framework MTLLibrary.h declares:
+  @interface MTLFunctionConstant : NSObject
+  @property (readonly) BOOL required;   // getter is `required`, NOT `isRequired`
+NativeBridgeMetalFrontend.mm declared `@property(nonatomic,getter=isRequired) BOOL required;`,
+so VFX (Weather.app WeatherVFXView) crashed with:
+  NSInvalidArgumentException: -[NBFunctionConstant required]: unrecognized selector sent to instance
+---
+ NativeBridgeMetalFrontend.mm | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 9eac9d81f3446b3ab2890f69a9bcae227f6fd329..e4330e7f173f84f1051dd14079e7f60275164773 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1897,7 +1897,7 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLDataType type;
+ @property(nonatomic) NSUInteger index;
+-@property(nonatomic,getter=isRequired) BOOL required;
++@property(nonatomic) BOOL required;
+ @end
+ @implementation NBFunctionConstant
+ @end

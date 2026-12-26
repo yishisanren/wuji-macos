@@ -1,0 +1,506 @@
+diff --git a/Platforms/Lenovo/wujiPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Lenovo/wujiPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 489dcbdc19a121b2d2b84de5c6b6adeb282dc1f9..f01445859aad7fa394478cb91087f8bcf9748a34 100644
+--- a/Platforms/Lenovo/wujiPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Lenovo/wujiPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -23,6 +23,10 @@ gMemoryDescriptor[] = {
+   {"Display_Demura",     0xA7D00000, 0x02C80000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
+   {"DBI_Dump",           0xAA980000, 0x05770000, NoHob,  MMAP_IO, INITIALIZED, Conv,   UNCACHED_UNBUFFERED_XN},
+   {"DXE_Heap",           0xB00F0000, 0x131A0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++#if WUJI_MORE_RAM >= 3
++  {"Low_RAM_1",          0xC3290000, 0x00B40000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++  {"Low_RAM_2",          0xC4800000, 0x02000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++#endif
+   {"Hypervisor_Heap",    0xC3DD0000, 0x00A30000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"FD_Reserved",        0xC6800000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+   {"UEFI_FD",            0xC6900000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+@@ -43,7 +47,9 @@ gMemoryDescriptor[] = {
+   {"HLOS_XNU",           0xE0000000, 0x13800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+   {"Display_Reserved",   0xFC800000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
+   {"LLCC_LPI",           0xFF800000, 0x00800000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++#ifndef WUJI_RAM16
+   {"HLOS_High_RAM",      0x8C0000000ULL, 0x140000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++#endif
+ 
+   // Other Memory Regions
+   {"IMEM_Cookie_Base",   0x14680000, 0x00001000, AddDev, MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
+@@ -61,8 +67,14 @@ gMemoryDescriptor[] = {
+   {"AOSS",               0x0B000000, 0x04000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"TLMM",               0x0F000000, 0x01000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"SMMU",               0x15000000, 0x00200000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+-  {"APSS_HM",            0x17000000, 0x08000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE}
++  {"APSS_HM",            0x17000000, 0x08000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++
++#ifdef WUJI_RAM16
++  // The RAM above 4 GiB, which PlatformSec.c fills in: four holes at most make five banks, and one is cut in two. Empty places are not returned.
++  {""}, {""}, {""}, {""}, {""}, {""}
++#endif
+ };
++STATIC_ASSERT (ARRAY_SIZE (gMemoryDescriptor) < 128, "MemoryInitPei.c has no room for more");
+ 
+ VOID
+ GetMemoryMap (
+@@ -71,4 +83,7 @@ GetMemoryMap (
+ {
+   *MemoryDescriptor      = gMemoryDescriptor;
+   *MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);
++#ifdef WUJI_RAM16
++  while (gMemoryDescriptor[*MemoryDescriptorCount - 1].Length == 0) (*MemoryDescriptorCount)--;
++#endif
+ }
+diff --git a/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/AArch64/PlatformHelper.S b/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/AArch64/PlatformHelper.S
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0498d070862f046bd216470d75668dfed8e6c5f
+--- /dev/null
++++ b/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/AArch64/PlatformHelper.S
+@@ -0,0 +1,4 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <AsmMacroLib.h>
++ASM_FUNC (PlatformAssemblyInitialize)
++  ret
+diff --git a/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/PlatformSec.c b/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/PlatformSec.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..385c85a11f7b7ee1081ff0c670df76516619435a
+--- /dev/null
++++ b/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/PlatformSec.c
+@@ -0,0 +1,308 @@
++/** @file
++  Which TB324ZC this is and what RAM it has, from the device tree the boot loader hands over in x0. Anything unknown stops, nothing is guessed.
++  The rules, their order, names and ranges are those of UniXNU-wuji's scripts/wuji-memory-rules.py. Known: MemoryMapLib.c's table gets the RAM
++  above 4 GiB, and SEC goes on. Unknown: the screen says why, then cold reset, and nothing after this first step of SEC runs.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/FdtLib.h>
++#include <Library/MemoryMapHelperLib.h>
++#include <Library/PlatformSecLib.h>
++#include <Library/PrintLib.h>
++#include <Library/ResetSystemLib.h>
++#include <Library/SerialPortLib.h>
++#include <Library/TimerLib.h>
++
++#define HIGH_BASE   0x880000000ULL
++#define CLEAN_BASE  0x8C0000000ULL     // no hole is known from here on
++#define OFFERED     0x886000000ULL     // the 96 MiB before are Android's lcp_dare pool: described to nobody
++#define HEAD        (SIZE_512MB + SIZE_64MB)      // 192 MiB for the kernel and what is loaded with it, and 1/64 of a window of 24 GiB, its largest: DARWIN_WINDOW_RESERVE
++#define AS_12_GB    0xAFFE00000ULL     // where the RAM ends for WUJI_RAM_TRY=3
++#define END(Range)  ((Range).Base + (Range).Size)
++#define TEXT_(X)    #X
++#define TEXT(X)     TEXT_ (X)
++#define SAY(...)    At += AsciiSPrint (Text + At, sizeof (Text) - At, __VA_ARGS__)
++
++typedef struct { UINT64 Base; UINT64 Size; CONST CHAR8 *Name; } RANGE;
++typedef struct { UINTN Count; RANGE Item[96]; } LIST;
++
++STATIC LIST    mMemory, mDdr, mNodes, mBanks;     // /memory, /ddr-regions, /reserved-memory; what is found: the RAM above 4 GiB
++STATIC UINT64  mTotal;
++STATIC RANGE   mWant, mGot;                       // where a rule was broken
++
++// The computer finds this in the firmware, and knows by it that the table is filled in at the start.
++STATIC CONST CHAR8  mMark[] = "WUJI-RAM more=" TEXT (WUJI_MORE_RAM) " try=" TEXT (WUJI_RAM_TRY);
++
++// In the order of the rules. While trying, the place here also sets how long the screen stays, so a computer can tell them apart.
++enum { KNOWN, NO_FDT, NO_DDR, NO_MEMORY, WRONG_SIZE, BANK0, BANKS, ORDER, LOW, RESERVED, TOP, HOLES, TABLE };
++STATIC CONST CHAR8 *CONST  mStop[][2] = {
++  { "OK", "" }, { "NO-FDT", "" },
++  { "NO-DDR", "the boot loader left /ddr-regions empty" }, { "NO-MEMORY", "no /memory above or below 4 GiB" },
++  { "SIZE", "the RAM is not 12, 16 or 24 GiB" }, { "BANK0", "the low bank is not 2 GiB at 80000000" },
++  { "BANKS", "the high banks do not follow each other from 880000000" }, { "ORDER", "/memory overlaps or is not in pages" },
++  { "LOW", "/memory below 4 GiB is not this tablet's" }, { "RESERVED", "/reserved-memory is not this tablet's (another ROM?)" },
++  { "TOP", "/memory does not end at the top of the RAM" }, { "HOLES", "a hole above 4 GiB where none is known" },
++  { "TABLE", "two ranges of the memory table overlap" }
++};
++
++// /memory below 4 GiB, as the boot loader fills it: the firmware's own memory is not in it. WUJI_RAM_TRY=2 wants a page more, which has to stop.
++STATIC CONST RANGE  mLow[] = {
++  { 0x81960000, 0x000A0000 + (WUJI_RAM_TRY == 2 ? SIZE_4KB : 0), "" }, { 0x81A60000, 0x001A0000, "" }, { 0x81CF4000, 0x0000C000, "" }, { 0x82478000, 0x00028000, "" },
++  { 0x82600000, 0x00100000, "" }, { 0x82800000, 0x02200000, "" }, { 0x8A980000, 0x00080000, "" }, { 0x9959C000, 0x00064000, "" },
++  { 0x9CE80000, 0x02E00000, "" }, { 0x9FFE0000, 0x00070000, "" }, { 0xA0910000, 0x00A70000, "" }, { 0xA5A00000, 0x1E3D0000, "" },
++  { 0xC4800000, 0x13000000, "" }, { 0xD79C0000, 0x00040000, "" }, { 0xD7C00000, 0x00400000, "" }, { 0xDFDA0000, 0x1FA60000, "" }
++};
++
++// The nodes of /reserved-memory with an address, without what follows the @.
++STATIC CONST RANGE  mReserved[] = {
++  { 0x80000000, 0xE00000, "gunyah_hyp_region" }, { 0x80E00000, 0x400000, "reserved_region" }, { 0x81200000, 0x200000, "cpucp_pdp_region" },
++  { 0x81A00000, 0x60000, "xbl_dtlog_region" }, { 0x81C00000, 0x60000, "aop_image_region" }, { 0x81C60000, 0x20000, "aop_cmd_db_region" },
++  { 0x81C80000, 0x74000, "aop_tme_uefi_merged_region" }, { 0x81D00000, 0x200000, "smem_region" }, { 0x81F00000, 0x100000, "pdp_ns_shared_region" },
++  { 0x82000000, 0x380000, "cpucp_scandump_region" }, { 0x82380000, 0x20000, "adsp_mhi_region" }, { 0x823A0000, 0x40000, "soccp_sdi_region" },
++  { 0x823E0000, 0x80000, "pmic_minii_dump_region" }, { 0x82460000, 0x18000, "qup_fw_region" }, { 0x824A0000, 0x100000, "pvm_fw_region" },
++  { 0x82700000, 0x100000, "tz_stat_region" }, { 0x82800000, 0x2000000, "qdss_apps_region" }, { 0x84A00000, 0x5500000, "dsm_partition_1_region" },
++  { 0x89F00000, 0xA80000, "dsm_partition_2_region" }, { 0x8AA00000, 0xEB00000, "mpss_region" }, { 0x99500000, 0x80000, "q6_mpss_dtb_region" },
++  { 0x99580000, 0x10000, "ipa_fw_region" }, { 0x99590000, 0xA000, "ipa_gsi_region" }, { 0x9959A000, 0x2000, "gpu_microcode_region" },
++  { 0x99600000, 0x800000, "camera_region" }, { 0x99E00000, 0x800000, "camera_2_region" }, { 0x9A600000, 0x800000, "video_region" },
++  { 0x9AE00000, 0x700000, "cvp_region" }, { 0x9B500000, 0x1900000, "cdsp_region" }, { 0x9CE00000, 0x80000, "q6_cdsp_dtb_region" },
++  { 0x9FC80000, 0x40000, "spu_secure_shared_memory_region" }, { 0x9FCC0000, 0x40000, "spu_secure_shared_memory_region" },
++  { 0x9FD00000, 0x2E0000, "spss_region_region" }, { 0xA0050000, 0x80000, "dcp_dtb_region" }, { 0xA00D0000, 0x300000, "dcp_region" },
++  { 0xA03D0000, 0x500000, "soccp_region" }, { 0xA08D0000, 0x40000, "soccp_dtb_region" }, { 0xA1380000, 0x80000, "q6_adsp_dtb_region" },
++  { 0xA1400000, 0x4600000, "adspslpi_region" }, { 0xC3DD0000, 0xA30000, "hypervisor_extended_heap_region" },
++  { 0xD7800000, 0x1C0000, "xbl_ramdump_region" }, { 0xD7A00000, 0x200000, "global_sync_region" }, { 0xD8000000, 0x800000, "tz_merged_region" },
++  { 0xF3800000, 0x4000000, "trust_ui_vm_region" }, { 0xF7C00000, 0x4C00000, "oem_vm_region" }, { 0xFC800000, 0x2B00000, "splash_region" },
++  { 0xFF800000, 0x800000, "llcc_lpi_region" }, { 0x880000000, 0x6000000, "lcp_dare_region" }
++};
++
++extern UINT64  gSecEntryArg0;
++INT32 fdt_check_full (CONST VOID *Fdt, UINTN Size);     // walks the whole tree; in the library, but not in FdtLib.h
++
++// Byte by byte: the MMU is off, an unaligned access would stop everything.
++STATIC UINT64 BigEndian (CONST UINT8 *Bytes, UINTN Count) {
++  UINT64  Value;
++
++  for (Value = 0; Count > 0; Count--) Value = LShiftU64 (Value, 8) | *Bytes++;
++  return Value;
++}
++
++// NULL, or why there is no tree at Address. Nothing is read before it is known to be RAM.
++STATIC CONST CHAR8 *CheckTree (UINT64 Address, UINTN *Length) {
++  CONST UINT8  *Tree = (CONST UINT8 *)(UINTN)Address;
++  UINT64       Size, Ram = 0;
++
++  for (UINTN i = 0; i < ARRAY_SIZE (mLow); i++) {
++    if (Address >= mLow[i].Base && Address < END (mLow[i])) Ram = END (mLow[i]) - Address;
++  }
++
++  if (Ram < 40 || (Address & 7) != 0) return "x0 is not an address in RAM where a device tree can be";
++  if (BigEndian (Tree, 4) != 0xD00DFEED) return "no device tree at x0";
++  Size = BigEndian (Tree + 4, 4);
++  if (Size < 40 || Size > SIZE_2MB || Size > Ram) return "the device tree at x0 has an impossible length";
++  // libfdt reads the structure in 32-bit words and the reservations in 64-bit ones, wherever the header says they are.
++  if ((BigEndian (Tree + 8, 4) & 3) != 0 || (BigEndian (Tree + 16, 4) & 7) != 0 || fdt_check_full (Tree, (UINTN)Size) != 0) {
++    return "the device tree at x0 is damaged";
++  }
++  *Length = (UINTN)Size;
++  return NULL;
++}
++
++// Adds pairs of address and size, sorted: the boot loader fills /memory in no order, and with empty ranges.
++STATIC VOID Add (LIST *List, CONST UINT8 *Pairs, INT32 Length, CONST CHAR8 *Name) {
++  for ( ; Pairs != NULL && Length >= 16; Length -= 16, Pairs += 16) {
++    RANGE  *Item = List->Item, New = { BigEndian (Pairs, 8), BigEndian (Pairs + 8, 8), Name };
++    UINTN  i;
++
++    if (New.Size == 0 || (i = List->Count++) >= ARRAY_SIZE (List->Item)) continue;     // one too many is counted, which stops
++    for ( ; i > 0 && (Item[i - 1].Base > New.Base || (Item[i - 1].Base == New.Base && Item[i - 1].Size > New.Size)); i--) Item[i] = Item[i - 1];
++    Item[i] = New;
++  }
++}
++
++STATIC VOID ReadTree (CONST VOID *Fdt) {
++  CONST FDT_PROPERTY  *Property;
++  CONST CHAR8         *Name;
++  CONST UINT8         *Reg;
++  INT32               Node, Child, Length = 0;
++
++  for (Node = FdtFirstSubnode (Fdt, 0); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
++    Name = FdtGetName (Fdt, Node, NULL);
++    if (AsciiStrCmp (Name, "memory") == 0 || AsciiStrnCmp (Name, "memory@", 7) == 0) {
++      Reg = FdtGetProp (Fdt, Node, "reg", &Length);
++      Add (&mMemory, Reg, Length, "");
++    } else if (AsciiStrCmp (Name, "ddr-regions") == 0) {
++      for (Child = FdtFirstPropertyOffset (Fdt, Node); Child >= 0; Child = FdtNextPropertyOffset (Fdt, Child)) {
++        Property = FdtGetPropertyByOffset (Fdt, Child, &Length);
++        Name     = FdtGetString (Fdt, Fdt32ToCpu (Property->NameOffset), NULL);
++        if (AsciiStrnCmp (Name, "region", 6) == 0) Add (&mDdr, (CONST UINT8 *)Property->Data, MIN (Length, 16), "");     // then come the chips
++      }
++    } else if (AsciiStrCmp (Name, "reserved-memory") == 0) {
++      for (Child = FdtFirstSubnode (Fdt, Node); Child >= 0; Child = FdtNextSubnode (Fdt, Child)) {
++        Reg = FdtGetProp (Fdt, Child, "reg", &Length);
++        Add (&mNodes, Reg, Length, FdtGetName (Fdt, Child, NULL));
++      }
++    }
++  }
++}
++
++// Two sorted lists; where they first differ is left in mWant and mGot.
++STATIC BOOLEAN Same (CONST RANGE *Got, UINTN Gots, CONST RANGE *Want, UINTN Wants) {
++  STATIC CONST RANGE  Nothing = { 0, 0, "nothing" };
++
++  for (UINTN i = 0; i < MAX (Gots, Wants); i++) {
++    mWant = i < Wants ? Want[i] : Nothing;
++    mGot  = i < Gots ? Got[i] : Nothing;
++    UINTN  Length = AsciiStrLen (mWant.Name);
++    if (mWant.Base != mGot.Base || mWant.Size != mGot.Size || AsciiStrnCmp (mWant.Name, mGot.Name, Length) != 0) return FALSE;
++    if (mGot.Name[Length] != '\0' && mGot.Name[Length] != '@') return FALSE;
++  }
++  return TRUE;
++}
++
++// The first rule that is broken, or KNOWN and the banks.
++STATIC UINTN Recognize (VOID) {
++  RANGE   *Memory = mMemory.Item, *Bank = mBanks.Item;
++  UINT64  End, Start, Holes = 0;
++  UINTN   i, Low = 0, Gaps = 0;
++
++  for (i = 0; i < mDdr.Count; i++) mTotal = mDdr.Item[i].Size > MAX_UINT64 - mTotal ? MAX_UINT64 : mTotal + mDdr.Item[i].Size;
++  while (Low < mMemory.Count && Memory[Low].Base < SIZE_4GB) Low++;
++  if (mDdr.Count == 0) return NO_DDR;
++  if (Low == 0 || Low == mMemory.Count) return NO_MEMORY;
++  if (mTotal != 12ULL * SIZE_1GB && mTotal != 16ULL * SIZE_1GB && mTotal != 24ULL * SIZE_1GB) return WRONG_SIZE;
++
++  for (i = 0, End = SIZE_2GB; i < mDdr.Count; End = i == 0 ? HIGH_BASE : END (mGot), i++) {
++    mGot  = mDdr.Item[i];
++    mWant = (RANGE){ End, i == 0 ? SIZE_2GB : mGot.Size, "" };
++    if (mGot.Base != End || mGot.Size != mWant.Size) return i == 0 ? BANK0 : BANKS;
++  }
++
++  for (i = 0, End = 0; i < mMemory.Count; End = END (mGot), i++) {
++    mGot  = Memory[i];
++    mWant = (RANGE){ End, 0, "or higher" };
++    if (((mGot.Base | mGot.Size) & (SIZE_4KB - 1)) != 0 || mGot.Base < End || END (mGot) < mGot.Base) return ORDER;
++  }
++
++  if (!Same (Memory, Low, mLow, ARRAY_SIZE (mLow))) return LOW;
++  if (!Same (mNodes.Item, mNodes.Count, mReserved, ARRAY_SIZE (mReserved))) return RESERVED;
++
++  mGot  = Memory[mMemory.Count - 1];
++  mWant = (RANGE){ mGot.Base, HIGH_BASE + mTotal - SIZE_2GB - mGot.Base, "" };
++  if (mGot.Size != mWant.Size) return TOP;
++
++  for (i = Low, End = HIGH_BASE; i < mMemory.Count; End = END (Memory[i]), i++) {
++    mWant  = (RANGE){ End, 0, "no hole" };
++    mGot   = (RANGE){ End, Memory[i].Base - End, "hole" };
++    Holes += mGot.Size;
++    // DarwinBoot starts the kernel's window at OFFERED, if the head of it fits there in one piece.
++    if (mGot.Size != 0 && (i == Low || ++Gaps > 4 || Holes > SIZE_256MB || Memory[i].Base > CLEAN_BASE || (End < OFFERED + HEAD && Memory[i].Base > OFFERED))) return HOLES;
++    if (i == Low || mGot.Size != 0) Bank[mBanks.Count++] = Memory[i];
++    else Bank[mBanks.Count - 1].Size += Memory[i].Size;
++  }
++
++  // Whole MiB, and the last two stay out: Android itself reserves the last page.
++  Bank[mBanks.Count - 1].Size -= SIZE_2MB;
++  for (i = 0, Low = mBanks.Count, mBanks.Count = 0; i < Low; i++) {
++    Start = ALIGN_VALUE (Bank[i].Base, SIZE_1MB);
++    End   = END (Bank[i]) & ~(UINT64)(SIZE_1MB - 1);
++    if (Start < End) Bank[mBanks.Count++] = (RANGE){ Start, End - Start, "" };
++  }
++  return KNOWN;
++}
++
++// The banks go into the empty places at the end of the table, cut at CLEAN_BASE: names and types there are those the table had for 16 GB.
++STATIC UINTN FillTable (VOID) {
++  EFI_MEMORY_REGION_DESCRIPTOR  *Map;
++  UINT8                         Maps;
++  UINT64                        Start, End;
++  UINTN                         i, j, Low = 0;
++
++  for (i = 0; i < mBanks.Count; i++) {
++    for (Start = MAX (mBanks.Item[i].Base, OFFERED); Start < END (mBanks.Item[i]); Start = End) {
++      End = Start < CLEAN_BASE ? MIN (END (mBanks.Item[i]), CLEAN_BASE) : END (mBanks.Item[i]);
++      if (Start < CLEAN_BASE && WUJI_MORE_RAM == 0) continue;
++      GetMemoryMap (&Map, &Maps);
++      Map[Maps] = (EFI_MEMORY_REGION_DESCRIPTOR){ "HLOS_High_RAM", Start, End - Start, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN };
++      if (Start >= CLEAN_BASE) continue;
++      AsciiSPrint (Map[Maps].Name, sizeof (Map[Maps].Name), "High_RAM_%d", (INT32)++Low);
++      if (WUJI_MORE_RAM == 1) Map[Maps].MemoryType = BsData;     // mapped, and nothing is allocated in them
++    }
++  }
++
++  // MemoryInitPei.c looks for this too, but only to stop with nothing on the screen.
++  GetMemoryMap (&Map, &Maps);
++  for (i = 0; i < Maps; i++) {
++    for (j = 0; j < Maps; j++) {
++      mWant = (RANGE){ Map[i].Address, Map[i].Length, Map[i].Name };
++      mGot  = (RANGE){ Map[j].Address, Map[j].Length, Map[j].Name };
++      if (i != j && mWant.Base <= mGot.Base && END (mWant) > mGot.Base) return TABLE;
++    }
++  }
++  return KNOWN;
++}
++
++// The text on the screen for Seconds, and then Android again. Never returns.
++STATIC VOID ShowAndReset (CHAR8 *Text, UINTN Length, UINTN Seconds, BOOLEAN Keep) {
++  EFI_MEMORY_REGION_DESCRIPTOR  Display;
++  UINT32                        *Console = (UINT32 *)(UINTN)0xC2000000;
++
++  // All of it: the cursor and the geometry of whoever ran before are at its end, and the text would follow them.
++  LocateMemoryRegionByName ("Display_Reserved", &Display);
++  ZeroMem ((VOID *)(UINTN)Display.Address, Display.Length);
++  SerialPortWrite ((UINT8 *)Text, Length);
++
++  // Also as Android's last console log (ramoops: signature, start, size, text). Should the RAM outlive the reset, /sys/fs/pstore has it.
++  if (Keep) {
++    Console[0] = 0x43474244;
++    Console[1] = Console[2] = (UINT32)Length;
++    CopyMem (Console + 3, Text, Length);
++  }
++
++  MicroSecondDelay (Seconds * 1000000);
++  ResetCold ();
++  CpuDeadLoop ();
++}
++
++VOID PlatformInitialize () {
++  EFI_MEMORY_REGION_DESCRIPTOR  *Map;
++  UINT8                         Maps;
++  CHAR8                         Text[2048];
++  CONST CHAR8                   *Given = "no";
++  UINT64                        Tree    = gSecEntryArg0;
++  UINTN                         i, At = 0, Length = 0, Code = NO_FDT;
++  CONST CHAR8                   *Why    = CheckTree (Tree, &Length);
++
++  if (Why == NULL) {
++    ReadTree ((CONST VOID *)(UINTN)Tree);
++    Why = "more ranges in the device tree than there is room for";
++    if (MAX (mMemory.Count, MAX (mDdr.Count, mNodes.Count)) <= ARRAY_SIZE (mMemory.Item)) {
++      Code = Recognize ();
++      if (Code == KNOWN && WUJI_RAM_TRY != 1) {
++        if (WUJI_RAM_TRY == 3) mBanks.Item[mBanks.Count - 1].Size = AS_12_GB - mBanks.Item[mBanks.Count - 1].Base;
++        Code = FillTable ();
++        if (Code == KNOWN) return;
++      }
++      Why = mStop[Code][1];
++    }
++  }
++
++  // Three empty lines first: the corners of the display are round.
++  SAY ("\n\n\nWUJI RAM %a%a\nx0 %lx\n", Code == KNOWN ? "" : "STOP: ", mStop[Code][0], Tree);
++  if (Code != KNOWN) SAY ("%a\n", Why);
++  if (Code >= BANK0) SAY ("want %lx-%lx %a\ngot %lx-%lx %a\n", mWant.Base, END (mWant), mWant.Name, mGot.Base, END (mGot), mGot.Name);
++  if (Length != 0) {
++    // Would UEFI hand out the memory that the tree is in? The names are those of MemoryMapLib.c.
++    GetMemoryMap (&Map, &Maps);
++    for (i = 0; i < Maps; i++) {
++      if (Map[i].MemoryType == EfiConventionalMemory && Tree + Length > Map[i].Address && Tree < Map[i].Address + Map[i].Length) Given = Map[i].Name;
++    }
++
++    SAY ("tree to %lx, %lu bytes, in RAM that UEFI gives away: %a\n", Tree + Length, (UINT64)Length, Given);
++    SAY ("RAM %lu MiB, ddr %d, memory %d, reserved %d\n", RShiftU64 (mTotal, 20), (INT32)mDdr.Count, (INT32)mMemory.Count, (INT32)mNodes.Count);
++  }
++
++  for (i = 0; Code == KNOWN && i < mBanks.Count; i++) SAY ("high %lx-%lx\n", mBanks.Item[i].Base, END (mBanks.Item[i]));
++  i = Code == KNOWN || WUJI_RAM_TRY == 0 ? 30 : 50 + 10 * Code;
++  SAY ("%a: nothing was started. Cold reset after %lu s.\n", mMark, (UINT64)i);
++  ShowAndReset (Text, At, i, Code > LOW || WUJI_RAM_TRY != 0);     // the console log only where the RAM below 4 GiB is known, or on the tablet that is tried
++}
+diff --git a/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/PlatformSecLib.inf b/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/PlatformSecLib.inf
+new file mode 100644
+index 0000000000000000000000000000000000000000..0aebea00d33e9050fdbb9bc9df0333e4fe4be241
+--- /dev/null
++++ b/Platforms/Lenovo/wujiPkg/Library/PlatformSecLib/PlatformSecLib.inf
+@@ -0,0 +1,29 @@
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = PlatformSecLib
++  FILE_GUID                      = 6E1B0E0A-5D3C-4B0E-9B1F-2A7C41605EC1
++  MODULE_TYPE                    = SEC
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = PlatformSecLib
++
++[Sources]
++  PlatformSec.c
++  AArch64/PlatformHelper.S
++
++[Packages]
++  ArmPkg/ArmPkg.dec
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  FdtLib
++  MemoryMapHelperLib
++  MemoryMapLib
++  PrintLib
++  ResetSystemLib
++  SerialPortLib
++  TimerLib
+diff --git a/Platforms/Lenovo/wujiPkg/wuji.dsc b/Platforms/Lenovo/wujiPkg/wuji.dsc
+index 8effc7f0fd97934ce9e3c8005a064b656d9ea334..d48656402b34a1bda8efc90d872efcece238eec4 100644
+--- a/Platforms/Lenovo/wujiPkg/wuji.dsc
++++ b/Platforms/Lenovo/wujiPkg/wuji.dsc
+@@ -22,8 +22,41 @@
+   #
+   SOC_TYPE                       = 0
+ 
++  # 1 = offer the OS the RAM that the boot loader's device tree has, 12, 16 or 24 GB (PlatformSecLib; UniXNU-wuji's board.toml sets it), 0 = 5 GiB.
++  DEFINE WUJI_RAM16              = 0
++
++  # With WUJI_RAM16, the RAM outside 0x8C0000000 and up, one step at a time: 0 = not described, 1 = that from 0x886000000 on
++  # mapped only, 2 = offered to the OS, 3 = 0xC3290000-0xC3DD0000 and 0xC4800000-0xC6800000 offered too.
++  DEFINE WUJI_MORE_RAM           = 0
++
++  # With WUJI_RAM16, for trials: 1 = only show what the device tree says and cold reset, 2 = one wrong rule, has to stop, 3 = as if the RAM were 12 GB.
++  DEFINE WUJI_RAM_TRY            = 0
++
+ !include KaanapaliPkg/KaanapaliPkg.dsc.inc
+ 
++[BuildOptions]
++  # Nothing in the firmware names the folder it was built in: the same sources give the same bytes anywhere. The .pdb files stay in Build.
++  # Of two that fit, clang takes the last. ${ }, not $( ): a long command line edk2 writes to a file, with something else for $( ).
++  *_CLANGPDB_*_CC_FLAGS    = "-ffile-prefix-map=${WORKSPACE}/=" "-ffile-prefix-map=${MODULE_DIR}/="
++  *_CLANGPDB_*_DLINK_FLAGS = /PDBALTPATH:%_PDB%
++  *_CLANGPDB_*_GENFW_FLAGS = --zero
++
++!if $(WUJI_RAM16) == 1
++[BuildOptions]
++  # A system that was not started: UniXNU leaves the reason on the screen for that long, then a cold reset leads back to Android.
++  *_*_*_CC_FLAGS = -DWUJI_RAM16=1 -DWUJI_MORE_RAM=$(WUJI_MORE_RAM) -DWUJI_RAM_TRY=$(WUJI_RAM_TRY) -DUNIXNU_FAILURE_RESET_SECONDS=30
++
++[PcdsFixedAtBuild]
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|1
++
++[LibraryClasses.common.SEC]
++  PlatformSecLib|wujiPkg/Library/PlatformSecLib/PlatformSecLib.inf
++  SerialPortLib|SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf     # in RELEASE too
++!endif
++!if $(WUJI_RAM_TRY) > 3 OR ($(WUJI_RAM_TRY) != 0 AND $(WUJI_RAM16) != 1)
++!error "WUJI_RAM_TRY is 0, or with WUJI_RAM16 = 1 also 1, 2 or 3"
++!endif
++
+ [PcdsFixedAtBuild]
+   # DDR Memory
+   gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
+diff --git a/Platforms/Lenovo/wujiPkg/wuji.fdf b/Platforms/Lenovo/wujiPkg/wuji.fdf
+index 56e0b33edda71f374dc000dcac6fb4e43472141c..854ee26aa7d8ef4ec11bddfcad95cf3888691cfc 100644
+--- a/Platforms/Lenovo/wujiPkg/wuji.fdf
++++ b/Platforms/Lenovo/wujiPkg/wuji.fdf
+@@ -49,20 +49,12 @@ READ_LOCK_STATUS   = TRUE
+   # IORT DT
+   INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+ 
+-  # Device Tree
+-  INF EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
+-
+   # UniXNU & DarwinBoot
+   INF UniXNUPkg/Application/UniXNU/UniXNU.inf
+   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   INF DarwinBootPkg/Driver/DarwinBoot.inf
+   INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+ 
+-  FILE FREEFORM = 25462CDA-221F-47DF-AC1D-259CFAA4E326 {
+-    SECTION RAW = wujiPkg/FdtBlob/wuji.dtb
+-    SECTION UI = "DeviceTreeBlob"
+-  }
+-
+   !include QcomPkg/Extra.fdf.inc
+ 
+ [FV.FVMAIN_COMPACT]
+diff --git a/Silicon/Silicium/SiliciumPkg/Extra.fdf.inc b/Silicon/Silicium/SiliciumPkg/Extra.fdf.inc
+index 8a799243d90c1cec70d244c93f5726887464b518..87ee356cfd889f24954dbb50782a3baebcf1793d 100644
+--- a/Silicon/Silicium/SiliciumPkg/Extra.fdf.inc
++++ b/Silicon/Silicium/SiliciumPkg/Extra.fdf.inc
+@@ -10,7 +10,6 @@
+   INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+   INF PcBdsPkg/MsBootPolicy/MsBootPolicy.inf
+   INF SiliciumPkg/Applications/UFPLoader/UFPLoader.inf
+-  INF SiliciumPkg/Applications/UFP/ufpdevicefw.inf
+ 
+   #
+   # RAW Files
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb14489abb9118e5f9d1a9d3613eee97476..81b37b946fdf2a6157fe2f95a6f1c64d504f52d1 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -216,8 +216,8 @@ PlatformBootManagerUnableToBoot ()
+   // Wait 10s
+   gBS->Stall (10000000);
+ 
+-  // Shutdown
+-  gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++  // Back to what is installed: this was started from RAM
++  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+ 
+   // Do Cpu Dead Loop
+   CpuDeadLoop ();

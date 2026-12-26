@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Fri, 25 Dec 2026 16:51:13 +0800
+Subject: [PATCH] free wakeup: each display keeps its own pace, and one without
+ a refresh is left to QuartzCore
+
+Two displays shared the last update's start: drawn in one round, the second moved the first's due time by its render time, and both were
+put off (model of SkyLight's updater: 2 x 120 Hz at 1.5 ms a frame 107, now 120). Without a mode vblDelta is 0, and a 60 Hz display was
+then paced at 120 Hz.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ FrameWakeup.h               | 38 +++++++++++++++++++++++++
+ NativeAdrenoMetalPlugin.mm  | 56 ++++++++++++++-----------------------
+ tests/frame_wakeup_test.cpp | 55 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 114 insertions(+), 35 deletions(-)
+ create mode 100644 FrameWakeup.h
+ create mode 100644 tests/frame_wakeup_test.cpp
+
+diff --git a/FrameWakeup.h b/FrameWakeup.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ecf0c85410dca911a6a5e169f1d251e63db3a28
+--- /dev/null
++++ b/FrameWakeup.h
+@@ -0,0 +1,38 @@
++// When WindowServer may start a display's next update (ca-free-wakeup=1; NativeAdrenoMetalPlugin.mm says why). Plain C++, for tests/frame_wakeup_test.cpp.
++#pragma once
++#include <cstdint>
++
++// One display's last update. Two displays update in one round, or each at its own rate, so neither may see the other's start.
++struct FramePace {
++    uintptr_t display = 0;
++    double began = 0, asked = 0;        // seconds; 0: never
++    unsigned told = 0;                  // the refresh last put into the log, in microseconds
++};
++
++struct FramePaces {
++    FramePace slots[8];                 // a display that is gone leaves its slot to a new one once the others are taken: the one asked longest ago
++    FramePace &of(uintptr_t display) {
++        FramePace *oldest = &slots[0];
++        for (FramePace &s : slots) {
++            if (s.display == display) return s;
++            if (s.asked < oldest->asked) oldest = &s;
++        }
++        *oldest = {display, 0, 0, 0};
++        return *oldest;
++    }
++};
++
++// The update's start is SkyLight's last ask before it, where its update callback began.
++static inline void frameBegan(FramePace &pace, double now) { pace.began = pace.asked && now - pace.asked < 0.003 ? pace.asked : now; }
++
++// The refresh to pace by; 0 when the display's own is not one (it has no mode yet, or is slower than 20 Hz): then QuartzCore's grid stands.
++static inline double frameRefresh(double own) { return own > 1.0 / 250 && own < 1.0 / 20 ? own : 0; }
++
++static inline double frameWakeup(FramePace &pace, double grid, double own, double now) {
++    pace.asked = now;
++    const double refresh = frameRefresh(own), start = pace.began;
++    if (grid <= 0 || !start || !refresh || now - start > 1.0) return grid;
++    const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
++    if (now < due) return due < grid ? due : grid;
++    return now > ahead ? now : ahead;
++}
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index c45fa1a607502286334fab53a038a9da9315a7c8..ffabc626835732280686f0edebf46fd13ecb729a 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -963,7 +963,9 @@ static id deviceForPort(unsigned port) {
+ #if TARGET_OS_OSX
+ #include <objc/runtime.h>
+ #include <mach/mach_time.h>
++#include <os/lock.h>
+ #include <atomic>
++#include "FrameWakeup.h"
+ // WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), each behind its boot argument.
+ //
+ // ca-triple-buffer=1 sets QuartzCore's debug option CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_):
+@@ -992,30 +994,17 @@ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
+ // the answer, so before the due time the answer is the due time less that delay, after it the least time 1.25 frames past the last
+ // start. Without an update in the last second the grid's answer stands. The refresh is the display's own at that moment
+ // (-vblDelta, host ticks; -minimumFrameTime is 0 on a display without a variable rate), so it follows the rate chosen in System
+-// Settings; vsync='s (120 by default) stands in for an answer that cannot be one.
++// Settings; without one the grid's answer stands too. The arithmetic, for each display apart, is in FrameWakeup.h.
+ // DroidVM: a heavy window drag from 60 to 96 frames a second.
+-static std::atomic<uint64_t> gUpdateBegan{0}, gLastAsk{0};
++static FramePaces gPaces;
++static os_unfair_lock gPacesLock = OS_UNFAIR_LOCK_INIT;
+ static double hostSeconds(uint64_t t) {
+     static mach_timebase_info_data_t base;
+     if (!base.denom) mach_timebase_info(&base);
+     return (double)t * base.numer / base.denom / 1e9;
+ }
+-static uint64_t hostTicks(double seconds) {
+-    static mach_timebase_info_data_t base;
+-    if (!base.denom) mach_timebase_info(&base);
+-    return (uint64_t)(seconds * 1e9 * base.denom / base.numer);
+-}
+ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+     if (strcmp(getprogname(), "WindowServer") || !publish::bootArgSet("ca-free-wakeup=1")) return;
+-    char args[1100] = {};
+-    size_t size = sizeof args - 1;
+-    unsigned hz = 120;
+-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0)
+-        if (const char *at = publish::bootArgToken(args, "vsync=")) {
+-            const int value = atoi(at + 6);
+-            if (value >= 30 && value <= 240) hz = (unsigned)value;
+-        }
+-    const double fixed = 1.0 / hz;
+     Class display = objc_getClass("CAWindowServerDisplay");
+     static SEL wakeSel = sel_registerName("nextWakeupTime"), beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"),
+                frameSel = sel_registerName("vblDelta");
+@@ -1032,28 +1021,25 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
+     static auto frameTime = reinterpret_cast<uint64_t (*)(id, SEL)>(method_getImplementation(frame));
+     static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+     method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id self, void *update, uint64_t software) {
+-        // The update's start is SkyLight's last ask before it, where its update callback began.
+-        const uint64_t now = mach_absolute_time(), asked = gLastAsk.load(std::memory_order_relaxed);
+-        gUpdateBegan.store(asked && now - asked < hostTicks(0.003) ? asked : now, std::memory_order_relaxed);
++        os_unfair_lock_lock(&gPacesLock);
++        frameBegan(gPaces.of((uintptr_t)(__bridge void *)self), hostSeconds(mach_absolute_time()));
++        os_unfair_lock_unlock(&gPacesLock);
+         return beginOriginal(self, beginSel, update, software);
+     }));
+     method_setImplementation(wake, imp_implementationWithBlock(^double(id self) {
+-        const double grid = wakeGrid(self, wakeSel);
+-        gLastAsk.store(mach_absolute_time(), std::memory_order_relaxed);
+-        const uint64_t began = gUpdateBegan.load(std::memory_order_relaxed);
+-        if (grid <= 0 || !began) return grid;
+-        const double now = hostSeconds(mach_absolute_time()), start = hostSeconds(began);
+-        if (now - start > 1.0) return grid;
+-        const double own = hostSeconds(frameTime(self, frameSel)), refresh = own > 1.0 / 250 && own < 1.0 / 20 ? own : fixed;
+-        static std::atomic<unsigned> told{0}, lines{0};       // the first 16 changes go to the log
+-        const unsigned us = (unsigned)(refresh * 1e6);
+-        if (told.exchange(us, std::memory_order_relaxed) != us && lines.fetch_add(1, std::memory_order_relaxed) < 16)
+-            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: a refresh is %.2f ms%{public}s, vblDelta says %.2f", refresh * 1e3,
+-                   refresh == own ? "" : " (vsync=)", own * 1e3);
+-        const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
+-        if (now < due) return due < grid ? due : grid;
+-        return now > ahead ? now : ahead;
++        const double grid = wakeGrid(self, wakeSel), own = hostSeconds(frameTime(self, frameSel));   // both take the display's lock: before ours
++        const unsigned us = (unsigned)(own * 1e6);
++        os_unfair_lock_lock(&gPacesLock);
++        FramePace &pace = gPaces.of((uintptr_t)(__bridge void *)self);
++        const double at = frameWakeup(pace, grid, own, hostSeconds(mach_absolute_time()));
++        const bool changed = pace.told != us;
++        pace.told = us;
++        os_unfair_lock_unlock(&gPacesLock);
++        static std::atomic<unsigned> lines{0};       // the first 16 changes go to the log
++        if (changed && lines.fetch_add(1, std::memory_order_relaxed) < 16)
++            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: a refresh is %.2f ms%{public}s", own * 1e3, frameRefresh(own) ? "" : ": left to QuartzCore");
++        return at;
+     }));
+-    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup on, at the display's own rate (else %.2f ms)", fixed * 1e3);
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup on, at each display's own rate");
+ }
+ #endif
+diff --git a/tests/frame_wakeup_test.cpp b/tests/frame_wakeup_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..47f56e5f4f810e2ddd69a6cbbd4650cfebd9cb84
+--- /dev/null
++++ b/tests/frame_wakeup_test.cpp
+@@ -0,0 +1,55 @@
++// clang++ -std=c++20 -Wall -Wextra -Werror tests/frame_wakeup_test.cpp -o /tmp/x && /tmp/x
++// SkyLight's updater as it reads in macOS 27.3: one round goes over the displays; one whose last update is less than 1.25 refreshes before
++// the answer (plus the updater's delay of 0.5 ms) is put off to the answer, the others are drawn one after the other.
++#include "../FrameWakeup.h"
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++struct Screen { double refresh, render, own; double last = -1, next = 0; int frames = 0, refused = 0; };
++
++static void run(std::vector<Screen> &screens, double seconds) {
++    FramePaces paces;
++    for (double t = 0.1, end = t + seconds; t < end;) {
++        const double round = t;
++        double next = end;
++        for (size_t i = 0; i < screens.size(); ++i) {
++            Screen &s = screens[i];
++            FramePace &pace = paces.of(i + 1);
++            auto ask = [&] { return frameWakeup(pace, (std::floor(t / s.refresh) + 1) * s.refresh, s.own, t) + 0.0005; };
++            if (double w = ask(); s.last >= w - 1.25 * s.refresh) { s.next = w; ++s.refused; }
++            else { s.last = round; frameBegan(pace, t); t += s.render; ++s.frames; s.next = ask(); }
++            if (s.next < next) next = s.next;
++        }
++        t = next > t ? next : t + 1e-5;
++    }
++}
++
++int main() {
++    int bad = 0;
++    // least: the share of its rate that each display must reach; and none may be put off more than 2.3 times a refresh of the fastest
++    auto check = [&](const char *name, std::vector<Screen> screens, double least) {
++        double fastest = 0;
++        for (Screen &s : screens) fastest = std::fmax(fastest, 1 / s.refresh);
++        run(screens, 10);
++        for (Screen &s : screens) {
++            const double rate = s.frames / 10.0, want = least / s.refresh;
++            const bool ok = rate >= want && s.refused <= 2.3 * fastest * 10;
++            printf("%s %s: %.1f of %.0f Hz, %d put off\n", ok ? "ok  " : "FAIL", name, rate, 1 / s.refresh, s.refused);
++            bad += !ok;
++        }
++    };
++    auto hz = [](double f, double render_ms) { return Screen{1 / f, render_ms / 1e3, 1 / f}; };
++    for (double f : {30.0, 60.0, 120.0, 144.0, 165.0}) check("alone", {hz(f, 2)}, 0.99);
++    for (double r : {0.5, 1.0, 1.5, 2.0}) {
++        for (double f : {60.0, 120.0, 165.0}) check("two alike", {hz(f, r), hz(f, r)}, 0.98);
++        for (double f : {60.0, 30.0}) check("inner 165 and outer", {hz(165, r), hz(f, r)}, 0.91);
++    }
++    for (double f : {30.0, 60.0, 15.0}) { Screen s = hz(f, 2); s.own = 0; check("no refresh of its own", {s}, 0.99); }
++    FramePaces p;                                       // nine displays, eight slots
++    for (uintptr_t d = 1; d <= 8; ++d) p.of(d).asked = (double)d;
++    p.of(9).asked = 9;
++    if (p.of(2).asked != 2 || p.of(9).asked != 9 || p.of(1).asked != 0) { puts("FAIL slots"); ++bad; }
++    printf("%s\n", bad ? "FAIL" : "PASS");
++    return bad != 0;
++}

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+	<key>CFBundleDisplayName</key><string>前置摄像头</string>
+	<key>CFBundleExecutable</key><string>WujiCamera</string>
+	<key>CFBundleIdentifier</key><string>org.unixnu.wuji-camera</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>WujiCamera</string>
+	<key>CFBundlePackageType</key><string>SYSX</string>
+	<key>CFBundleShortVersionString</key><string>2.0</string>
+	<key>CFBundleVersion</key><string>3</string>
+	<key>LSMinimumSystemVersion</key><string>26.0</string>
+	<key>NSSystemExtensionUsageDescription</key><string>提供平板的前置摄像头</string>
+	<key>CMIOExtension</key>
+	<dict>
+		<key>CMIOExtensionMachServiceName</key><string>org.unixnu.wuji-camera</string>
+	</dict>
+</dict>
+</plist>

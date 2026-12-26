@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:52:40 +0800
+Subject: [PATCH] metal: 0102, a pass may lack an attachment the pipeline names
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal                  | 2 +-
+ scripts/build-adreno-metal-bridge.py | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 47a422eccdbde3e393f9cfd00415cd401a02cf47..d0fd236f407e32978490c1de07e49d3b3cc3a7dd 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 47a422eccdbde3e393f9cfd00415cd401a02cf47
++Subproject commit d0fd236f407e32978490c1de07e49d3b3cc3a7dd
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index 9421542ed7920ecbec5f4880daa3c6b36ef98926..ec535a840e9b6a8709c18d656fae9b6cb0669217 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -52,6 +52,7 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0099-runtime-depth-stencil-attachment-read.patch',
+     '0100-air-optional-mtlb-extended-header.patch',
+     '0101-runtime-tell-attachment-formats.patch',
++    '0102-runtime-unused-attachments.patch',
+ ]]
+ 
+ 

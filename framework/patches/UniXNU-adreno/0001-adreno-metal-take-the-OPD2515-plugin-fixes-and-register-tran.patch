@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:31:27 +0800
+Subject: [PATCH] adreno-metal: take the OPD2515 plugin fixes and register
+ translator 0097-0100
+
+drivers/AdrenoMetal moves from bfb49d4 to the OPD2515 series plus the Flutter
+Apple3 policy and our cluster matrix patch. The bridge build applies the four
+new translator patches after 0096.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal                  | 2 +-
+ scripts/build-adreno-metal-bridge.py | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index bfb49d4e7230e03898a51dea0d51c2ba79e69645..5934cb297224be69b845f5a14e6edb9703288daf 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit bfb49d4e7230e03898a51dea0d51c2ba79e69645
++Subproject commit 5934cb297224be69b845f5a14e6edb9703288daf
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index d74095b76b3c4fb0588db00b0219078224e2bd1f..1ec762820d2f6acf069db09314b300559da8f636 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -47,6 +47,10 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0013-runtime-m49-over-seed-audit-fixes.patch',
+     '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',
+     '0096-consumer-worker-start.patch',
++    '0097-translator-cluster-matrix-xor.patch',
++    '0098-adreno-sandbox-metal-cache.patch',
++    '0099-runtime-depth-stencil-attachment-read.patch',
++    '0100-air-optional-mtlb-extended-header.patch',
+ ]]
+ 
+ 

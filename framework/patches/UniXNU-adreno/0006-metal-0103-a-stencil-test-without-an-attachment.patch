@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:08:15 +0800
+Subject: [PATCH] metal: 0103, a stencil test without an attachment
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal                  | 2 +-
+ scripts/build-adreno-metal-bridge.py | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 5178c370055d5a4d9f9b5aadef9deeb885fffb9e..e0723abd8fa64f39ec18ed0415ff6f1443fee389 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 5178c370055d5a4d9f9b5aadef9deeb885fffb9e
++Subproject commit e0723abd8fa64f39ec18ed0415ff6f1443fee389
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index ec535a840e9b6a8709c18d656fae9b6cb0669217..8750b9da7b99ed3fcc7d40ba3ae628cbcbfbd21c 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -53,6 +53,7 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0100-air-optional-mtlb-extended-header.patch',
+     '0101-runtime-tell-attachment-formats.patch',
+     '0102-runtime-unused-attachments.patch',
++    '0103-runtime-hidden-stencil.patch',
+ ]]
+ 
+ 

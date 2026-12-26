@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:08:18 +0800
+Subject: [PATCH] AdrenoMetal: a stitchable function's signature
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index fe96edf11981223b99e1c06649f0703cc1813a5a..ab8907fe09759cce07b543f64c5f7e7f8a2a62f9 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit fe96edf11981223b99e1c06649f0703cc1813a5a
++Subproject commit ab8907fe09759cce07b543f64c5f7e7f8a2a62f9

@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 12:58:51 +0800
+Subject: [PATCH] Test: check-fence-wait.py runs again
+
+Members and functions added since had no stand-ins. The types come from the source now. Both variants are compiled, macOS's and iPadOS's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Test/check-fence-wait.py | 56 +++++++++++++++++++++++++++++++++-------
+ 1 file changed, 46 insertions(+), 10 deletions(-)
+
+diff --git a/Test/check-fence-wait.py b/Test/check-fence-wait.py
+index da8f9783156be0ba4d34c56f8cd370970ee42ee5..99c43a932e428e3a35fcdc7f7c8174950456c483 100644
+--- a/Test/check-fence-wait.py
++++ b/Test/check-fence-wait.py
+@@ -16,16 +16,24 @@ for start, end, keep in [('    bool gpuWrote(', '    static void fenceFired(', '
+     at = text.index(start)
+     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
+ 
++def struct(start):
++    at = text.index(start)
++    return text[at:text.index('};', at) + 2] + '\n'
++types = struct('struct NativeAdrenoSurfaceFenceInfo {') + struct('    struct E1Snapshot {')
++
+ harness = r'''
+ #include <cassert>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
++#include "types.inc"
+ struct OriginalLegacySwapRequest {};
++struct DirectSlot {uint64_t physical,midPhysical,lastPhysical;};
+ static uint64_t clockNow=1000000;
+ static uint64_t mach_absolute_time() { return clockNow; }
+ static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *out) { *out=time; }
+ static uint32_t native_legacy_direct[14];
+-static uint64_t native_legacy_swap_timeouts;
++static uint64_t native_legacy_swap_timeouts,native_legacy_e1_stats[16],native_legacy_last_display_wait;
+ static bool queryKnown;
+ static uint32_t querySubmitted,queryRetired,queryReason;
+ static bool detail(uint32_t *submitted,uint32_t *retired,uint32_t *extra) {
+@@ -40,6 +48,16 @@ static bool (*queryDetail)(uint32_t *,uint32_t *,uint32_t *)=detail;
+ static bool (*queryLegacy)(uint32_t *,uint32_t *)=legacy;
+ #define native_adreno_fences_detail (*queryDetail)
+ #define native_adreno_fences (*queryLegacy)
++// Only for a frame the panel fetches itself (slot), which none here is.
++static bool (*surfaceFence)(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *);
++static bool (*ringDone)(uint32_t *,uint32_t *);
++static void (*armWatch)(uint32_t,uint32_t,uint32_t,bool);
++#define native_adreno_surface_fence (*surfaceFence)
++#define native_adreno_ring_done_lockfree (*ringDone)
++#define native_adreno_arm_display_watch (*armWatch)
++static void sheng_gpu_note_display_wait() {}
++struct Phase1Write {Phase1Write() {}};
++static void obsInc(unsigned) {}
+ enum {GpuTraceDisplayFence=22};
+ static unsigned lastReason;
+ template<class... Args> static void gpuTraceEvent(unsigned,unsigned,uint64_t,unsigned reason,Args...) {lastReason=reason;}
+@@ -49,12 +67,23 @@ struct Timer {
+     void cancelTimeout() {delay=0;}
+ };
+ struct Display {
+-    const OriginalLegacySwapRequest *fenceFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
++    const OriginalLegacySwapRequest *fenceFor=nullptr,*gpuRequest=nullptr,*latchRequest=nullptr;
++    struct {const OriginalLegacySwapRequest *request=nullptr;} tracked[8],takenSwaps[8];
++    struct {void reset() {} void cancelPendingWork() {}} periodEst,scanReturn,snapshotPin;
++    E1Snapshot pendingE1={};
++    bool phase1=false,latchCoarseWake=false,timedKickDeferred=false,e1HaveSurf=false,gopSurfaceFence=false,gopFenceIrq=false,fenceWatchArmed=false,fenceWakeSource=false;
++    uint16_t e1Flags=0;
++    uint32_t e1SurfTarget[2]={},e1SurfEpoch=0,lastFenceWaitUs=0;
++    uint64_t e1StartUs=0,e1SurfReadyUs=0,e1GlobalReadyUs=0,vsyncPllAnchor=0,measuredPeriod=0,lastConfirmedLatchAbs=0,pendingSwapTime=0;
++    int pendingSlot=-1;
+     uint32_t fenceTarget=0;
+     uint64_t fenceSince=0;
+     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false;
+     Timer timer;
+-    Timer *fenceTimer=&timer;
++    Timer *fenceTimer=&timer,*latchTimer=nullptr;
++    void disarmFenceWatch() {fenceWatchArmed=false;}
++    void clearStaged() {}
++    static uint64_t nowUs() {return clockNow/1000;}
+     unsigned waits=0,passed=0;
+     uint64_t traceId(const OriginalLegacySwapRequest *) {return 1;}
+     void stat(unsigned) {}
+@@ -98,9 +127,14 @@ int main() {
+     query(true,140,139);assert(!d.gpuWrote(&a));
+     query(false,0,0,1);assert(!d.gpuWrote(&b) && !d.fenceCaptured && !d.fenceTarget && !d.fenceSlow);
+     query(true,150,149);assert(!d.gpuWrote(&b) && d.fenceTarget==150);
+-    d.validated[0]=&b;d.gpuRequest=&b;d.transferred=true;d.gpuRetired=true;
+-    assert(d.cancelSwapsAfterTimeout() && !d.timer.delay && !d.fenceFor && !d.fenceCaptured);
+-    assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
++    d.tracked[0].request=&b;d.gpuRequest=&b;d.transferred=true;d.gpuRetired=true;
++#if defined(NATIVE_LEGACY_MACOS)
++    const bool answer=false;   // are_timings_enabled there
++#else
++    const bool answer=true;
++#endif
++    assert(d.cancelSwapsAfterTimeout()==answer && !d.timer.delay && !d.fenceFor && !d.fenceCaptured);
++    assert(!d.tracked[0].request && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
+     // The family may reuse the cancelled request address.
+     query(true,160,159);assert(!d.gpuWrote(&b) && d.fenceTarget==160);
+     query(true,161,160);assert(d.gpuWrote(&b));
+@@ -124,8 +158,10 @@ int main() {
+ with tempfile.TemporaryDirectory(prefix='gop-fence-wait-') as directory:
+     root = Path(directory)
+     (root / 'methods.inc').write_text('\n'.join(methods))
++    (root / 'types.inc').write_text(types)
+     (root / 'test.cpp').write_text(harness)
+-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+-                    str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
+-    subprocess.run([str(root / 'test')], check=True)
++    for system in [], ['-DNATIVE_LEGACY_MACOS=1']:
++        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-class-memaccess', '-Wno-address', '-Wno-pointer-bool-conversion',
++                        '-fsanitize=address,undefined', '-fno-omit-frame-pointer', *system,
++                        str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
++        subprocess.run([str(root / 'test')], check=True)

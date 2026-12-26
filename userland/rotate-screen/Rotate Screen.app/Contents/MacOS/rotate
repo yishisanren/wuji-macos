@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/osascript -l JavaScript /private/var/ngpu/test/rotate.js next

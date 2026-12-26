@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Fri, 25 Dec 2026 16:51:10 +0800
+Subject: [PATCH] Panic screen: follow frames in all of the kernel's addresses
+
+A kernel stack is allocated from the heap, which lies below the image where the kernel's heap range starts at the bottom of its
+addresses: with the image's base as the limit the list of frames stayed empty there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ scripts/xnu-panic-screen.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
+index 188a2c8a679a1a55bbcd43efd774fa77e7e9bb5e..678f9a76343c058d88045a9fdcc4f9003ef94be8 100644
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -260,7 +260,7 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+     text (&g, "\nframes");
+     for (unsigned i = 0; i < 24; i++) {
+       const u64 at = (u64)fp;
+-      if (at < 0xfffffff000000000UL || (at & 15)) break;
++      if (at < 0xffffffe000000000UL || (at & 15)) break;
+       const u64 next = fp[0], lr = fp[1] & 0x0000007fffffffffUL;   /* the return address without its pointer authentication bits */
+       put (&g, ' ');
+       number (&g, lr | 0xffffff8000000000UL, 16, 16, 1);

@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:26:22 +0800
+Subject: [PATCH] translator: lower cluster matrix multiply to XOR shuffles
+ (0097)
+
+SimdMatrix multiply-add on a full 32-wide cluster used dynamic shuffles, which
+ir3 expands into per-lane loops. Exchange operands with constant XOR shuffles
+instead: the 8x8 kernel drops from 19642 instructions and 385 loops to 3102
+instructions and one loop, and no longer spills.
+
+SEMANTICS_VERSION moves to 2304 so translated shaders are rebuilt.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../0097-translator-cluster-matrix-xor.patch  | 169 ++++++++++++++++++
+ 1 file changed, 169 insertions(+)
+ create mode 100644 bridge/patches/0097-translator-cluster-matrix-xor.patch
+
+diff --git a/bridge/patches/0097-translator-cluster-matrix-xor.patch b/bridge/patches/0097-translator-cluster-matrix-xor.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..f47d72467dc61fbe2e44f626d594ddb543024eb5
+--- /dev/null
++++ b/bridge/patches/0097-translator-cluster-matrix-xor.patch
+@@ -0,0 +1,169 @@
++diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
++index eb5b46b..d5ffa99 100644
++--- a/crates/metal2vulkan/src/cache/mod.rs
+++++ b/crates/metal2vulkan/src/cache/mod.rs
++@@ -60,7 +60,7 @@ mod tests;
++ /// unchanged version, and its bless records the version. Independent of the crate's version and of
++ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
++ /// history.
++-pub const SEMANTICS_VERSION: u32 = 2303;
+++pub const SEMANTICS_VERSION: u32 = 2304;
++ 
++ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
++ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
++diff --git a/crates/metal2vulkan/src/lower/simd/agx.rs b/crates/metal2vulkan/src/lower/simd/agx.rs
++index 37bf787..cc2156c 100644
++--- a/crates/metal2vulkan/src/lower/simd/agx.rs
+++++ b/crates/metal2vulkan/src/lower/simd/agx.rs
++@@ -137,7 +137,7 @@ impl AgxStrategy {
++             AgxStrategy::Shfl => 26 * 6 + 32,
++             AgxStrategy::MatMad(m) => {
++                 let round = narrow::round_words(m.form);
++-                96 + u32::from(m.dim) * (72 + 2 * round)
+++                96 + u32::from(m.dim) * (144 + 2 * round)
++             }
++             AgxStrategy::Emask(e) => {
++                 let per = e.leaf.cost().saturating_add(64);
++diff --git a/crates/metal2vulkan/src/lower/simd/group.rs b/crates/metal2vulkan/src/lower/simd/group.rs
++index 17e8250..c4bdc3f 100644
++--- a/crates/metal2vulkan/src/lower/simd/group.rs
+++++ b/crates/metal2vulkan/src/lower/simd/group.rs
++@@ -277,7 +277,7 @@ pub(super) struct Lane {
++     pub(super) l: SValue,
++     /// The simdgroup is the aligned 32 lanes of `l` (`Cluster32`, and the emulated tier) rather
++     /// than the whole subgroup.
++-    cluster: bool,
+++    pub(super) cluster: bool,
++     /// The emulated tier's workgroup exchange.
++     pub(super) emu: Option<Emu>,
++     /// The `SubgroupSize` builtin on the `PartialFragment` tier when the function has a partly
++diff --git a/crates/metal2vulkan/src/lower/simd/matrix.rs b/crates/metal2vulkan/src/lower/simd/matrix.rs
++index 2eec18c..1eea9d7 100644
++--- a/crates/metal2vulkan/src/lower/simd/matrix.rs
+++++ b/crates/metal2vulkan/src/lower/simd/matrix.rs
++@@ -41,8 +41,9 @@
++ //!   one carries the `a` cells of steps `2m` and `2m + 1` (one lane owns both), and the `dim / 2`
++ //!   step pairs are the trips of a loop with no unrolling hint, which each driver unrolls or not
++ //!   as it compiles (its compile's memory grows with every subgroup instruction it compiles; with
++-//!   `DontUnroll` RADV ran one real kernel's loop 12% slower). Every operand format is
++-//!   converted exactly to `f32` first (`half` and `bfloat` are held widened; 8-bit floats decode
+++//!   `DontUnroll` RADV ran one real kernel's loop 12% slower). In a 32-lane cluster every
+++//!   lane of which takes part, they are shuffles by a constant mask, written out ([`xor_steps`]).
+++//!   Every operand format is converted exactly to `f32` first (`half` and `bfloat` are held widened; 8-bit floats decode
++ //!   exactly). When every format is `half` each step rounds to `half` (the `f16matmad` form);
++ //!   otherwise the sum accumulates in `f32` and rounds once to the result format.
++ //!
++@@ -81,7 +82,7 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
++ use crate::spirv::builder::FunctionBuilder;
++ use crate::spirv::error::BResult;
++ use crate::spirv::ids::Value as SValue;
++-use crate::spirv::ir::{BinOp, GlslOp, MemAccess};
+++use crate::spirv::ir::{BinOp, GlslOp, MemAccess, ShuffleOp};
++ 
++ use super::check_operands;
++ use super::group::{bin_k, lane, shuffle, Lane, Live};
++@@ -242,7 +243,7 @@ impl MatrixStrategy {
++                 lane + build
++                     + convert
++                     + 2 * narrow::round_words(fmt_form(m.result))
++-                    + 8 * (72 + 2 * step_round)
+++                    + 8 * (144 + 2 * step_round)
++             }
++             MatrixStrategy::Load(b) | MatrixStrategy::Store(b) => {
++                 let per = b.leaf.cost().saturating_add(64);
++@@ -606,7 +607,8 @@ pub(super) struct TileMad {
++ /// on a subgroup, where the multiply-add is [`TileMad::divergent`], through the ballot of the
++ /// lanes executing it. MSL makes a multiply-add outside uniform control flow within the
++ /// simdgroup undefined (section 2.4), so the product is promised only where the whole simdgroup
++-/// takes part. On a subgroup the steps are [`paired_steps`]; the emulated tier's exchange reads
+++/// takes part. On a subgroup the steps are [`paired_steps`], in a cluster every lane of which
+++/// takes part [`xor_steps`]; the emulated tier's exchange reads
++ /// each cell alone, the steps written out.
++ pub(super) fn tile_mad(
++     fb: &mut FunctionBuilder<'_>,
++@@ -638,6 +640,9 @@ pub(super) fn tile_mad(
++             a: pair(fb, a)?,
++             b: pair(fb, b)?,
++         };
+++        if ln.cluster && live.is_none() {
+++            return xor_steps(fb, how, &cells, own, acc);
+++        }
++         return paired_steps(fb, ln, how, &cells, acc);
++     }
++     // Values 0 and 1 are the `a` cells, 2 and 3 the `b` cells.
++@@ -790,6 +795,75 @@ fn paired_steps(
++     ])
++ }
++ 
+++/// The cells `v` (a `vec2`) of every lane whose Metal index differs from `own` only in `bits`:
+++/// entry `t` is the lane whose bit `bits[i]` is bit `i` of `t`. The shuffles name their lanes by a
+++/// constant mask, below 32 so the read stays in the cluster, and the two-way exchanges after them
+++/// undo the calling lane's own bits. Every lane of the cluster takes part.
+++fn gather(
+++    fb: &mut FunctionBuilder<'_>,
+++    v: SValue,
+++    own: SValue,
+++    bits: &[u32],
+++) -> BResult<Vec<[SValue; 2]>> {
+++    let mut at = vec![[
+++        fb.composite_extract(v, &[0])?,
+++        fb.composite_extract(v, &[1])?,
+++    ]];
+++    for t in 1..1u32 << bits.len() {
+++        let mask = (bits.iter().enumerate())
+++            .filter(|(i, _)| t >> i & 1 == 1)
+++            .fold(0, |m, (_, bit)| m | bit);
+++        let by = super::group::k(fb, mask)?;
+++        let x = fb.group_shuffle(ShuffleOp::Xor, v, by)?;
+++        at.push([
+++            fb.composite_extract(x, &[0])?,
+++            fb.composite_extract(x, &[1])?,
+++        ]);
+++    }
+++    for (i, bit) in bits.iter().enumerate() {
+++        let set = bin_k(fb, BinOp::BitwiseAnd, own, *bit)?;
+++        let set = bin_k(fb, BinOp::INotEqual, set, 0)?;
+++        for lo in (0..at.len()).filter(|t| t >> i & 1 == 0) {
+++            let hi = lo | 1 << i;
+++            for j in 0..2 {
+++                let (x, y) = (at[lo][j], at[hi][j]);
+++                at[lo][j] = fb.select(set, y, x)?;
+++                at[hi][j] = fb.select(set, x, y)?;
+++            }
+++        }
+++    }
+++    Ok(at)
+++}
+++
+++/// The steps of a multiply-add every lane of a 32-lane cluster takes part in, written out over the
+++/// cells [`gather`] reads, in the order and with the roundings of [`paired_steps`]. The shuffles of
+++/// [`paired_steps`] take a lane index that differs between lanes, which a device whose shuffle
+++/// needs a uniform one (Adreno: ir3's `ir3_nir_lower_subgroups`) runs as a loop per scalar.
+++fn xor_steps(
+++    fb: &mut FunctionBuilder<'_>,
+++    how: &TileMad,
+++    cells: &Cells,
+++    own: SValue,
+++    mut acc: [SValue; 2],
+++) -> BResult<[SValue; 2]> {
+++    // The bits `kept_bits` leaves out, in the order `owner_bits` fills them from `k >> 1` and `k`.
+++    let (a_bits, b_bits): (&[u32], &[u32]) = if how.dim == 4 {
+++        (&[1], &[2, 4])
+++    } else {
+++        (&[1, 8], &[2, 4, 16])
+++    };
+++    let a = gather(fb, cells.a, own, a_bits)?;
+++    let b = gather(fb, cells.b, own, b_bits)?;
+++    for (k, b) in b.iter().enumerate() {
+++        let av = a[k >> 1][k & 1];
+++        for (bv, slot) in b.iter().zip(&mut acc) {
+++            let r = fb.glsl(GlslOp::Fma, &[av, *bv, *slot])?;
+++            *slot = narrow::round(fb, how.step, r)?;
+++        }
+++    }
+++    Ok(acc)
+++}
+++
++ /// Emit strategy `s` of call `at` and bind its result.
++ pub(super) fn emit(
++     cx: &mut EmitCx<'_>,

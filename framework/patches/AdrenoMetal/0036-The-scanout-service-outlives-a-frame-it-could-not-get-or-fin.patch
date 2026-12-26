@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 13:01:41 +0800
+Subject: [PATCH] The scanout service outlives a frame it could not get or
+ finish
+
+A frame whose pages could not be mapped, or that the display driver had given
+up when its copy was done, ended the service for good, while the display driver
+went on offering frames to it. Both count as failures now and the next frame is
+waited for; only a display driver that is gone ends the service. Then its
+connection is closed, so that the display driver can tell.
+
+Today's display driver keeps the place of a frame it could not map; freeing it
+is the driver's half of this change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ GpuScanoutClient.h       | 10 ++++++---
+ NativeMetalBridgePhase.h |  2 ++
+ bridge/scanout_host.mm   | 46 +++++++++++++++++++++++++++++++++++++---
+ 3 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/GpuScanoutClient.h b/GpuScanoutClient.h
+index 6d87e4a583ddea6594925e439c796d1fad638b78..16f786cb52bbab99a0dd926c082f5e6c2eb881c1 100644
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ // Userspace side of the GPU hand-off (boot-arg fb-gpu=1): serves the display driver's frames with the GPU. For every offered frame the
+ // GPU copies the compositor's surface pages into the scanout mapping (GpuScanoutPresenter.h), and the swap is completed with the GPU's
+-// verdict. A failed copy is reported as failed; the display driver then falls back to its own path and counts it.
++// verdict. A failed copy is reported as failed; the display driver then falls back to its own path and counts it. One frame that cannot be
++// delivered or completed does not end the service: the display driver goes on offering frames as long as it takes this client for alive.
+ // The calls reach the kernel through a Transport. In the plugin that is the Adreno accelerator's connection (the original sandbox profiles
+ // admit that class, not the presenter's own service): methods 0x7000 + NGP_METHOD_* through the tunnel selector, scanout as memory type 0x5343.
+ #pragma once
+@@ -41,6 +42,7 @@ struct Stats {
+ 
+ class Client {
+ public:
++    ~Client() {delete presenter_;}
+     // Reads the mode and maps the scanout; false with stats.step telling where it stopped.
+     bool open(id<MTLDevice> device, const Transport &transport, Stats *stats) {
+         transport_ = transport;
+@@ -79,7 +81,8 @@ public:
+             if ((unsigned)status == 0xe00002d6u /* kIOReturnTimeout */) {++stats_->timeouts; return true;}
+             ++stats_->failures;
+             stats_->error = status;
+-            return false;
++            // This frame's pages could not be mapped here; the next one may well be.
++            return (unsigned)status == 0xe00002bdu /* kIOReturnNoMemory */;
+         }
+         const size_t page = (size_t)getpagesize();
+         {   // measurement: the second half of the run copies half the rows
+@@ -110,7 +113,8 @@ public:
+         if (NBTraceSwap) NBTraceSwap(offeredUs, copiedUs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000, (uint32_t)swap.sequence, (uint32_t)r);
+         // One mark a frame among SkyLight's: its height / 8 in the upper 12 bits, the GPU's own time in us below, 0 for a failed frame.
+         if (kdebug_trace) kdebug_trace(0x31cbfff0, swap.height / 8 << 20 | (presenter_->gpuUs() & 0xfffff), swap.sequence, (uint64_t)r, 0);
+-        if (completed) {++stats_->failures; stats_->error = completed; return false;}
++        // Refused: the display driver gave this frame up meanwhile. When it is gone itself, the next wait says so.
++        if (completed) {++stats_->failures; stats_->error = completed; return true;}
+         if (r == gpupresent::kOk) ++stats_->frames; else ++stats_->failures;
+         return true;
+     }
+diff --git a/NativeMetalBridgePhase.h b/NativeMetalBridgePhase.h
+index 94b860af842748a60c608e49bff3359ab0fd67cf..44dcad0e9c5547ffa243be61e9468a0c8e1facc4 100644
+--- a/NativeMetalBridgePhase.h
++++ b/NativeMetalBridgePhase.h
+@@ -139,6 +139,8 @@ static void serveScanout(Gpu &gpu, id device) {
+                      (unsigned)st.error);
+         }
+     }
++    // The display driver learns that nobody serves any more; the client above has let go of the scanout by now.
++    if (link.conn && link.closeFn) link.closeFn(link.conn);
+     streamText7(gpu, line);
+ }
+ static void run(Gpu &gpu, const char *turnipPath) {
+diff --git a/bridge/scanout_host.mm b/bridge/scanout_host.mm
+index 540bb7b32d25bd7e8da0b783c818c89f61fb6bd3..36b9922a2ef732346e03f700f22b3a02fbaa9db2 100644
+--- a/bridge/scanout_host.mm
++++ b/bridge/scanout_host.mm
+@@ -2,7 +2,7 @@
+ // Host check of the GPU scanout (GpuScanoutPresenter.h): a half-float frame converted by the compute kernel stores exactly the bytes of the
+ // display driver's table (NativeHalfCodes.h), for linear and encoded frames, with padded rows on both sides; a BGRA frame is copied with
+ // its alpha opaque; a frame of another size is resampled as tests/scanout_scale_test.cpp checked the taps; a frame that cannot be shown is
+-// refused with the scanout untouched.
++// refused with the scanout untouched; and the service outlives a frame that was not delivered or not wanted any more.
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #include <cstdio>
+@@ -11,7 +11,7 @@
+ #include <initializer_list>
+ #include <vector>
+ #include "../NativeBridgeMetalFrontend.h"
+-#include "../GpuScanoutPresenter.h"
++#include "../GpuScanoutClient.h"
+ 
+ // Shader priming's progress lives in the plugin (PrimeShaders.h); the frontend's telemetry reads it.
+ extern "C" {volatile uint32_t native_prime_compiling, native_prime_libraries_done, native_prime_libraries_total, native_prime_made, native_prime_rate;}
+@@ -62,6 +62,45 @@ static int scaled(id<MTLDevice> device, uint32_t sw, uint32_t sh, bool flat) {
+     return !ok;
+ }
+ 
++// The display driver played by a script: what each wait and each completion answers.
++struct Script {uint8_t *scanout, *frame; size_t bytes; std::vector<int> waits, completions; std::vector<uint32_t> told;};
++static int service(id<MTLDevice> device) {
++    const size_t bytes = 1 << 20;
++    const int kNoMemory = (int)0xe00002bd, kTimeout = (int)0xe00002d6, kBadArgument = (int)0xe00002c2, kNotReady = (int)0xe00002d8;
++    Script script = {(uint8_t *)pages(bytes), (uint8_t *)pages(bytes), bytes, {0, kNoMemory, kTimeout, 0, 0, kNotReady}, {0, kBadArgument, 0}, {}};
++    if (!script.scanout || !script.frame) return 1;
++    memset(script.frame, 0x40, bytes);
++    memset(script.scanout, 0, bytes);
++    gpuscanout::Transport transport = {&script,
++        [](void *c, uint32_t method, const void *in, size_t, void *out, size_t) -> int {
++            Script &s = *(Script *)c;
++            if (method == NGP_METHOD_MODE) {*(NGPMode *)out = {NGP_VERSION, NGP_BGRX8888, 200, 320, 800, 800 * 320}; return 0;}
++            std::vector<int> &script = method == NGP_METHOD_WAIT_SWAP ? s.waits : s.completions;
++            if (script.empty()) return -1;
++            const int answer = script.front();
++            script.erase(script.begin());
++            if (method == NGP_METHOD_COMPLETE_SWAP) s.told.push_back(((const NGPComplete *)in)->status);
++            else if (!answer) *(NGPSwap *)out = {s.told.size() + 1, (uint64_t)s.frame, s.bytes, 160 * 4, 160, s.told.size() == 2 ? 100000u : 256u, NGP_BGRX8888, 0};
++            return answer;
++        },
++        [](void *c, uint64_t *address, uint64_t *length) -> int {*address = (uint64_t)((Script *)c)->scanout; *length = ((Script *)c)->bytes; return 0;},
++        nullptr};
++    gpuscanout::Stats st = {};
++    std::vector<bool> goesOn;
++    {
++        gpuscanout::Client client;
++        if (!client.open(device, transport, &st)) {std::printf("FAIL service: open stops at %d\n", st.step); return 1;}
++        while (goesOn.size() < 6) {goesOn.push_back(client.serveOne(1)); if (!goesOn.back()) break;}
++    }
++    // Shown; not delivered; nothing offered; shown but given up meanwhile; too large, so refused by us; the display driver is gone.
++    const bool ok = goesOn == std::vector<bool>{true, true, true, true, true, false} && script.told == std::vector<uint32_t>{0, 0, 0xe00002bc} && st.frames == 1 &&
++                    st.failures == 4 && st.timeouts == 1 && st.verified == 0 && *(uint32_t *)script.scanout == 0xff404040u;
++    if (!ok) std::printf("FAIL service: %zu rounds, %zu completions, frames %llu, failures %llu, verified %llu, pixel %08x\n", goesOn.size(), script.told.size(),
++                         (unsigned long long)st.frames, (unsigned long long)st.failures, (unsigned long long)st.verified, *(uint32_t *)script.scanout);
++    free(script.frame); free(script.scanout);
++    return !ok;
++}
++
+ int main(int argc, char **argv) {
+     @autoreleasepool {
+         if (argc < 3) return 2;
+@@ -116,9 +155,10 @@ int main(int argc, char **argv) {
+         if (presenter.present({in, inBytes, inStride, width, height, 0, 77}) != gpupresent::kBadFrame) {std::printf("FAIL unknown format taken\n"); ++failed;}
+         const uint32_t sizes[][2] = {{320, 512}, {360, 576}, {450, 720}, {525, 840}, {160, 256}};
+         for (const auto &size : sizes) for (bool flat : {false, true}) failed += scaled(device, size[0], size[1], flat);
++        failed += service(device);
+         if (failed) return 1;
+         std::printf("PASS: half-float frames convert to the display driver's bytes on the GPU (linear and encoded), BGRA copies opaque, unknown formats refused, "
+-                    "scaled frames match their taps\n");
++                    "scaled frames match their taps, the service outlives a lost frame\n");
+     }
+     return 0;
+ }

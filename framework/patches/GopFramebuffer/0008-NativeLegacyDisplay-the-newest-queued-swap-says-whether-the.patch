@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>>
+Date: Thu, 24 Dec 2026 12:50:35 +0800
+Subject: [PATCH] NativeLegacyDisplay: the newest queued swap says whether the
+ panel is to be dark
+
+A dark frame told the standby to switch off when it had been drawn, also with a bright one behind it that had been queued meanwhile and had asked for
+light already: half a second later the panel went off under the bright frame. The state follows the newest swap of the whole queue now, also when one is
+put in before others or taken away, and a drawn dark frame switches off only if that is dark.
+UniXNU's side hears of every queued frame here (native_legacy_swap_queued_observed), no longer from validateSwap(), after which the family may still
+refuse it. Needs UniXNU's display standby of the same day: with an older one bright frames work as before, but a newer one without this never hears
+of one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 36 ++++++++++++++++++++++--------------
+ 1 file changed, 22 insertions(+), 14 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 186eea6ec3353af6642dc3e487f22cb70c931d40..4886383923eefac7f98aa235ef2ebd94814bc21e 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -315,9 +315,10 @@ extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_imp
+ extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch) __attribute__((weak_import));
+ // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
+ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+-static bool gPanelBlanked=false;
++static bool gPanelBlanked=false;   // the newest swap in the queue is a blank one; with none waiting, the last one was (track())
+ extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
+ extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
++extern "C" void native_legacy_swap_queued_observed(const void *request,const void *surface) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+ // swaps in the queue (at most 8 are counted) << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap queued, 2 fence wait
+ // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
+@@ -477,13 +478,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+ #endif
+         return id;
+     }
++    static OSObject *surfaceOf(const OriginalLegacySwapRequest *request) {
++        OSObject *surface=nullptr;memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));return surface;
++    }
+     // The queue is what counts: every request in it gets its record, one that has left it loses its own. validateSwap() cannot do this. It runs on
+     // the client's thread before the command gate, where the family may still refuse the swap, and others are queued or cancelled meanwhile.
+     // The family queues a swap and calls kickSwapQueue() in one hold of the gate, so none is shown or taken away before it was seen here. It
+-    // has no limit on how many wait: one beyond the eighth is seen when it moves up.
++    // has no limit on how many wait: one beyond the eighth gets its record when it moves up.
++    // What a swap means for the console and the panel waits until here, too: one that is refused, by validateSwap() or by the family after it,
++    // changes nothing. The panel is to be what the newest one in the queue is, whatever waits before that.
+     void track() {
+         Tracked old[8];memcpy(old,tracked,sizeof(old));
+-        const OriginalLegacySwapRequest *r=pendingSwapRequest();
++        const OriginalLegacySwapRequest *r=pendingSwapRequest(),*newest=nullptr;
+         unsigned arrived=0;
+         for(unsigned i=0;i<8;++i) {
+             tracked[i]={};
+@@ -491,21 +497,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const uint32_t id=swapID(r);
+             for(const Tracked &t:old)if(t.request==r && t.id==id)tracked[i]=t;
+             if(!tracked[i].request){tracked[i]={r,id,nowUs(),mach_absolute_time(),++traceNextRequest,false};arrived|=1u<<i;}
+-            r=queuedAfter(r);
++            newest=r;r=queuedAfter(r);
++        }
++        for(;r;r=queuedAfter(r))newest=r;
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        if(arrived)handOffConsole();
++#endif
++        const bool blank=newest?!surfaceOf(newest):gPanelBlanked,wasBlanked=gPanelBlanked;   // validateSwap() accepts one without a surface as a blank one only
++        if(arrived || blank!=wasBlanked) {
++            gPanelBlanked=blank;__atomic_store_n(&native_legacy_panel_off,blank?1u:0u,__ATOMIC_RELEASE);
++            if(!blank && wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);
+         }
+         for(unsigned i=0;i<8;++i)if(arrived>>i&1)noteArrival(tracked[i].request);
+     }
+-    // The swap is in the queue now, not only accepted. What follows from it for the console and the panel waits until here: one that is refused, by
+-    // validateSwap() or by the family after it, changes nothing.
+     void noteArrival(const OriginalLegacySwapRequest *request) {
+         if(request==gpuRequest)gpuRetired=true;   // the family took away the one that is being copied, which lay here: the end of its copy is not this one's
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-        handOffConsole();
+-#endif
+-        OSObject *surface=nullptr;memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+-        const bool wasBlanked=gPanelBlanked;gPanelBlanked=!surface;   // validateSwap() accepts one without a surface as a blank one only
+-        __atomic_store_n(&native_legacy_panel_off,surface?0u:1u,__ATOMIC_RELEASE);
+-        if(surface && wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);
++        if(&native_legacy_swap_queued_observed)native_legacy_swap_queued_observed(request,surfaceOf(request));
+         stat(0);note(1,-1,request);
+         const unsigned depth=trackedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+     }
+@@ -1656,7 +1663,8 @@ public:
+             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
+             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
+             finishTransfer(request,false,mach_absolute_time());
+-            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
++            // Not with a bright one behind it, which has asked for light already. track() has just looked: the family took this one.
++            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);
+             return;
+         }
+         if(!surface->metaCast("IOSurface"))return;

@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:08:15 +0800
+Subject: [PATCH] runtime: a stencil test without an attachment reads 0, as
+ Metal's (0103)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../patches/0103-runtime-hidden-stencil.patch | 203 ++++++++++++++++++
+ 1 file changed, 203 insertions(+)
+ create mode 100644 bridge/patches/0103-runtime-hidden-stencil.patch
+
+diff --git a/bridge/patches/0103-runtime-hidden-stencil.patch b/bridge/patches/0103-runtime-hidden-stencil.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..13c50afc75691e317f12aaa73143776ce210ae19
+--- /dev/null
++++ b/bridge/patches/0103-runtime-hidden-stencil.patch
+@@ -0,0 +1,203 @@
++Test the stencil without a stencil attachment as Metal does
++
++Metal runs a stencil test in a pass without a stencil attachment against a hidden stencil of 0 (measured, `Refusal::StencilAttachment`).
++The runtime refused every such draw. A test that only compares has one outcome there, for every fragment: the draw runs, or draws
++nothing. A draw whose operations would change the hidden stencil, or whose faces' outcomes differ, is still refused. a third-party keyboard's text atlas
++is drawn with such a state.
++
++diff --git a/crates/metal2vulkan-runtime/src/depth_stencil.rs b/crates/metal2vulkan-runtime/src/depth_stencil.rs
++index a68e6bc..7d20e17 100644
++--- a/crates/metal2vulkan-runtime/src/depth_stencil.rs
+++++ b/crates/metal2vulkan-runtime/src/depth_stencil.rs
++@@ -49,6 +49,36 @@ pub(crate) struct Face {
++     pub(crate) write_mask: u32,
++ }
++ 
+++impl Face {
+++    /// Whether a fragment of the face passes against a stencil of 0; `None` where an operation it
+++    /// may then take leaves another value there.
+++    fn passes_zero(&self, reference: u32) -> Option<bool> {
+++        use vk::{CompareOp as C, StencilOp as O};
+++        let passes = match self.compare {
+++            // The reference is on the left: nothing is less than 0, everything is at least 0.
+++            C::NEVER | C::LESS => false,
+++            C::EQUAL | C::LESS_OR_EQUAL => reference & self.compare_mask == 0,
+++            C::GREATER | C::NOT_EQUAL => reference & self.compare_mask != 0,
+++            _ => true,
+++        };
+++        let keeps = |op| {
+++            let left = match op {
+++                O::KEEP | O::ZERO | O::DECREMENT_AND_CLAMP => 0,
+++                O::REPLACE => reference,
+++                O::INCREMENT_AND_CLAMP | O::INCREMENT_AND_WRAP => 1,
+++                _ => 0xff,
+++            };
+++            left & self.write_mask & 0xff == 0
+++        };
+++        let kept = if passes {
+++            keeps(self.pass) && keeps(self.depth_fail)
+++        } else {
+++            keeps(self.fail)
+++        };
+++        kept.then_some(passes)
+++    }
+++}
+++
++ impl Tests {
++     /// The depth test's part: whether it runs, whether it writes, and its compare operation.
++     pub(crate) fn depth(&self) -> (bool, bool, vk::CompareOp) {
++@@ -60,6 +90,15 @@ impl Tests {
++         (self.stencil, self.faces)
++     }
++ 
+++    /// The stencil test in a pass without a stencil attachment, which Metal runs against a hidden
+++    /// stencil of 0: whether every fragment passes it (`Some(true)`) or none does (`Some(false)`).
+++    /// `None` where the faces differ, or where an operation would change the hidden stencil, which
+++    /// the runtime does not keep.
+++    pub(crate) fn hidden_stencil(&self, references: [u32; 2]) -> Option<bool> {
+++        let [front, back] = [0, 1].map(|at| self.faces[at].passes_zero(references[at]));
+++        front.filter(|_| front == back)
+++    }
+++
++     /// The tests of `descriptor`, by the translator's mapping.
++     pub(crate) fn of(descriptor: &DepthStencilDescriptor) -> Tests {
++         let state = depth_stencil_state(descriptor);
++@@ -129,3 +168,49 @@ impl DepthStencilState {
++         Arc::ptr_eq(self.device.core(), core)
++     }
++ }
+++
+++#[cfg(test)]
+++mod hidden_stencil_tests {
+++    use super::{DepthStencilDescriptor, Tests};
+++    use crate::{CompareFunction, StencilOperation};
+++
+++    #[test]
+++    fn a_test_without_an_attachment_reads_zero() {
+++        use CompareFunction as C;
+++        let tests = |compare, pass, write_mask| {
+++            let mut d = DepthStencilDescriptor::default();
+++            for face in [&mut d.front_face_stencil, &mut d.back_face_stencil] {
+++                face.stencil_compare_function = compare;
+++                face.depth_stencil_pass_operation = pass;
+++                face.write_mask = write_mask;
+++            }
+++            Tests::of(&d)
+++        };
+++        let keep = StencilOperation::Keep;
+++        // Under a reference of 0, then of 1.
+++        for (compare, zero, one) in [
+++            (C::Never, false, false),
+++            (C::Less, false, false),
+++            (C::Equal, true, false),
+++            (C::LessEqual, true, false),
+++            (C::Greater, false, true),
+++            (C::NotEqual, false, true),
+++            (C::GreaterEqual, true, true),
+++            (C::Always, true, true),
+++        ] {
+++            let t = tests(compare, keep, !0);
+++            assert_eq!(t.hidden_stencil([0, 0]), Some(zero));
+++            assert_eq!(t.hidden_stencil([1, 1]), Some(one));
+++        }
+++        assert_eq!(tests(C::Equal, keep, !0).hidden_stencil([0, 1]), None);
+++        let replace = |mask| tests(C::Always, StencilOperation::Replace, mask);
+++        assert_eq!(replace(!0).hidden_stencil([1, 1]), None);
+++        assert_eq!(replace(!0).hidden_stencil([0, 0]), Some(true));
+++        assert_eq!(replace(0).hidden_stencil([1, 1]), Some(true));
+++        let count = |op| tests(C::Always, op, !0).hidden_stencil([0, 0]);
+++        assert_eq!(count(StencilOperation::IncrementClamp), None);
+++        assert_eq!(count(StencilOperation::DecrementClamp), Some(true));
+++        assert_eq!(count(StencilOperation::DecrementWrap), None);
+++        assert_eq!(count(StencilOperation::Invert), None);
+++    }
+++}
++diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
++index c5f23c8..25bc4e6 100644
++--- a/crates/metal2vulkan-runtime/src/error.rs
+++++ b/crates/metal2vulkan-runtime/src/error.rs
++@@ -1055,8 +1055,8 @@ pub enum Refusal {
++     /// Basis: metal-measured (an Apple M4, macOS 27.0.1: Metal's validation stops a NaN or
++     /// infinite origin; the other fields are taken by the same rule).
++     ViewportNotFinite,
++-    /// A draw under a depth-stencil state that tests the stencil, in a pass without a stencil
++-    /// attachment.
+++    /// A draw under a depth-stencil state that changes the stencil, or whose faces' tests differ,
+++    /// in a pass without a stencil attachment. A test that only compares runs as Metal's.
++     ///
++     /// Basis: metal-measured (an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain
++     /// Metal tests it against a hidden stencil of 0 that the runtime does not keep).
++@@ -2804,7 +2804,7 @@ impl fmt::Display for Refusal {
++             ),
++             Refusal::ViewportNotFinite => f.write_str("a viewport field is NaN or infinite"),
++             Refusal::StencilAttachment => {
++-                f.write_str("a draw tests the stencil in a pass without a stencil attachment")
+++                f.write_str("a draw changes the stencil in a pass without a stencil attachment")
++             }
++             Refusal::NoVisibilityResultBuffer => {
++                 f.write_str("a visibility result mode is set in a pass without a visibility result buffer")
++diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
++index 31ecc41..aad3632 100644
++--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
+++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
++@@ -3468,7 +3468,12 @@ impl RenderCommandEncoder {
++             return gap(DrawKind::AttachmentFormats);
++         }
++         if self.tests.stencil && self.pass.stencil.is_none() {
++-            return Err(Error::Refused(Refusal::StencilAttachment));
+++            // Vulkan passes every fragment here, so a test that does the same needs nothing.
+++            match self.tests.hidden_stencil(self.stencil_reference) {
+++                Some(true) => {}
+++                Some(false) => return Ok(()),
+++                None => return Err(Error::Refused(Refusal::StencilAttachment)),
+++            }
++         }
++         // The index buffer: its `VkBuffer`, the offset there, and the index type. An indirect
++         // draw's count is the GPU's, so its indices are checked to start inside the buffer: one
++diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
++index 741d516..3965379 100644
++--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
+++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
++@@ -1315,19 +1315,27 @@ pub(crate) mod on_device {
++                 assert_eq!(read(&stencil, 1), want, "{name}: the stencil");
++             }
++ 
++-            // A stencil test in a pass without a stencil attachment is refused.
+++            // Without a stencil attachment the test runs against a stencil of 0, which nothing
+++            // may change: the reference is 0 again, so a draw passes, fails under 1, and a
+++            // replacing one is refused.
++             let plain = state(name, &device, &plain);
++             let command_buffer = queue.command_buffer().expect("a command buffer");
++             let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
++                 .unwrap_or_else(|error| panic!("{name}: {error}"));
++             draw(encoder.set_render_pipeline_state(&plain));
+++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++             draw(encoder.set_depth_stencil_state(Some(&equal)));
+++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+++            encoder.set_stencil_reference_value(1);
+++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+++            draw(encoder.set_depth_stencil_state(Some(&replace)));
++             assert!(
++                 matches!(
++                     encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
++                     Err(Error::Refused(Refusal::StencilAttachment))
++                 ),
++-                "{name}: a stencil test without a stencil attachment"
+++                "{name}: a stencil write without a stencil attachment"
++             );
++             encoder.end_encoding();
++             run(name, &command_buffer);
++diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
++index d7ed8e7..1f94d14 100644
++--- a/docs/REFUSALS.md
+++++ b/docs/REFUSALS.md
++@@ -309,7 +309,7 @@ Columns:
++ | `TessellationFactorOffset` | A tessellation factor buffer whose factors, at its address plus the offset, start at an odd byte | every device (a public call's own check of its arguments) | `metal-documented`: `setTessellationFactorBuffer:offset:instanceStride:`'s offset is a multiple of 4; Metal's validation stops a patch draw with any other | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_tessellation_factor_buffer)` | `-` |
++ | `ArgumentPlace` | An indirect dispatch's arguments, an indexed draw's indices, or a visibility result, at a byte of the allocation the buffer's block lies in (its... | every device (a public call's own check of its arguments) | `ours`: `vkCmdDispatchIndirect` reads its arguments at a multiple of 4 in the `VkBuffer`, `vkCmdBindIndexBuffer` takes indices at a multiple of their size in the memory, and `vkCmdCopyQueryPoolResults` writes 64-bit results at a multiple of 8, `VUID-vkCmdCopyQueryPoolResults-flags-00823`; a Metal buffer starts at an aligned address, so Metal's offset rules alone keep each aligned there | 4: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` (+2) | `-` |
++ | `ViewportNotFinite` | A viewport with a field that is NaN or infinite (but its origin's x, which draws nothing) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops a NaN or infinite origin; the other fields are taken by the same rule | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)` | `-` |
++-| `StencilAttachment` | A draw under a depth-stencil state that tests the stencil, in a pass without a stencil attachment | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a hidden stencil of 0 that the runtime does not keep | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
+++| `StencilAttachment` | A draw under a depth-stencil state that changes the stencil, or whose faces' tests differ, in a pass without a stencil attachment. A test that only compares runs as Metal's | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a hidden stencil of 0 that the runtime does not keep | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
++ | `NoVisibilityResultBuffer` | A visibility result mode but `Disabled` (`setVisibilityResultMode:offset:`) in a pass with no visibility result buffer | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `setVisibilityResultMode(_:offset:)`: "To create a render pass that can enable visibility testing, assign an MTLBuffer instance to the visibilityResultBuffer property of an MTLRenderPassDescriptor" | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
++ | `VisibilityResultOffset` | A visibility result mode but `Disabled` at an offset that is not a multiple of 8, or whose 8 bytes run past the visibility result buffer | every device (a public call's own check of its arguments) | `metal-documented`: `MTLRenderCommandEncoder.h`: "offset must be a multiple of 8"; Apple's page for `visibilityResultBuffer`: "The GPU stores visibility results as 64-bit integers, so you need to reserve 8 bytes for each visibility result" | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
++ | `VisibilityResultOffsetTaken` | A visibility result mode but `Disabled` at an offset a mode of the encoder took before, `Disabled` between them or not | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `setVisibilityResultMode(_:offset:)`: "You can set a specific offset value only once per render pass"; Metal's validation stops it, "using the same offset (0) in the visibility buffer twice in the same command encoder is not allowed", an Apple M3 Max, macOS 27.0.1, the conformance case `visibility-counting-revisit`, where plain Metal adds the later draws to the result | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |

@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yishisanren <yishisanren@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:37:10 +0800
+Subject: [PATCH] runtime: a pass without a stencil gets one when a draw needs
+ it (0103)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../patches/0103-runtime-hidden-stencil.patch | 365 +++++++++++++++---
+ 1 file changed, 304 insertions(+), 61 deletions(-)
+
+diff --git a/bridge/patches/0103-runtime-hidden-stencil.patch b/bridge/patches/0103-runtime-hidden-stencil.patch
+index 7c60fab9f81a39b08cdd568ee90c6d0828eea46f..823753181d8729e5883a0edf00772b9264302f8b 100644
+--- a/bridge/patches/0103-runtime-hidden-stencil.patch
++++ b/bridge/patches/0103-runtime-hidden-stencil.patch
+@@ -1,13 +1,13 @@
+ Test the stencil without a stencil attachment as Metal does
+ 
+-Metal runs a stencil test in a pass without a stencil attachment against a hidden stencil of 0 (measured, `Refusal::StencilAttachment`).
+-The runtime refused every such draw. A test that only compares has one outcome there, for every fragment: the draw runs, or draws
+-nothing. Still refused: a draw whose operations would change the hidden stencil, whose faces' outcomes differ, whose fragment function
+-writes `[[stencil]]` (each fragment then has its own reference), or that draws nothing while a function writes memory. a third-party keyboard's text
+-atlas is drawn with such a state.
++Metal runs a stencil test in a pass without a stencil attachment against a stencil of 0 the pass keeps (measured,
++`Refusal::StencilAttachment`). The runtime refused every such draw. A test that every fragment passes now needs nothing, and one that none
++passes leaves out the draw. Any other gives the pass a stencil attachment of the encoder's own, for the rest of the pass: the rendering
++ends and begins again with it, and content that names no stencil format takes a `VkPipeline` that names that one. Still refused beside a
++depth attachment (Vulkan takes one view for both) or a linear colour attachment. a third-party keyboard's settings, a Flutter app, draw their text this way.
+ 
+ diff --git a/crates/metal2vulkan-runtime/src/depth_stencil.rs b/crates/metal2vulkan-runtime/src/depth_stencil.rs
+-index a68e6bc..7d20e17 100644
++index a68e6bc..e3e41f3 100644
+ --- a/crates/metal2vulkan-runtime/src/depth_stencil.rs
+ +++ b/crates/metal2vulkan-runtime/src/depth_stencil.rs
+ @@ -49,6 +49,36 @@ pub(crate) struct Face {
+@@ -47,14 +47,13 @@ index a68e6bc..7d20e17 100644
+  impl Tests {
+      /// The depth test's part: whether it runs, whether it writes, and its compare operation.
+      pub(crate) fn depth(&self) -> (bool, bool, vk::CompareOp) {
+-@@ -60,6 +90,15 @@ impl Tests {
++@@ -60,6 +90,14 @@ impl Tests {
+          (self.stencil, self.faces)
+      }
+  
+ +    /// The stencil test in a pass without a stencil attachment, which Metal runs against a hidden
+ +    /// stencil of 0: whether every fragment passes it (`Some(true)`) or none does (`Some(false)`).
+-+    /// `None` where the faces differ, or where an operation would change the hidden stencil, which
+-+    /// the runtime does not keep.
+++    /// `None` where the faces differ, or where an operation would change the hidden stencil.
+ +    pub(crate) fn hidden_stencil(&self, references: [u32; 2]) -> Option<bool> {
+ +        let [front, back] = [0, 1].map(|at| self.faces[at].passes_zero(references[at]));
+ +        front.filter(|_| front == back)
+@@ -63,7 +62,7 @@ index a68e6bc..7d20e17 100644
+      /// The tests of `descriptor`, by the translator's mapping.
+      pub(crate) fn of(descriptor: &DepthStencilDescriptor) -> Tests {
+          let state = depth_stencil_state(descriptor);
+-@@ -129,3 +168,49 @@ impl DepthStencilState {
++@@ -129,3 +167,49 @@ impl DepthStencilState {
+          Arc::ptr_eq(self.device.core(), core)
+      }
+  }
+@@ -114,23 +113,26 @@ index a68e6bc..7d20e17 100644
+ +    }
+ +}
+ diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+-index c5f23c8..bc997b1 100644
++index c5f23c8..5588b66 100644
+ --- a/crates/metal2vulkan-runtime/src/error.rs
+ +++ b/crates/metal2vulkan-runtime/src/error.rs
+-@@ -1055,8 +1055,10 @@ pub enum Refusal {
++@@ -1055,11 +1055,12 @@ pub enum Refusal {
+      /// Basis: metal-measured (an Apple M4, macOS 27.0.1: Metal's validation stops a NaN or
+      /// infinite origin; the other fields are taken by the same rule).
+      ViewportNotFinite,
+ -    /// A draw under a depth-stencil state that tests the stencil, in a pass without a stencil
+ -    /// attachment.
+-+    /// A draw in a pass without a stencil attachment under a depth-stencil state that changes the
+-+    /// stencil, whose faces' tests differ, or that passes nothing while a function writes memory;
+-+    /// or a tested draw whose fragment function writes `[[stencil]]`. Any other test runs as
+-+    /// Metal's.
+++    /// A draw whose stencil test needs a stencil in a pass that has no stencil attachment and
+++    /// cannot be given one: beside a depth attachment, or a linear colour attachment. Any other
+++    /// such draw runs as Metal's.
+      ///
+      /// Basis: metal-measured (an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain
+-     /// Metal tests it against a hidden stencil of 0 that the runtime does not keep).
+-@@ -2804,7 +2806,7 @@ impl fmt::Display for Refusal {
++-    /// Metal tests it against a hidden stencil of 0 that the runtime does not keep).
+++    /// Metal tests it against a stencil of 0 that the pass keeps).
++     StencilAttachment,
++     /// A visibility result mode but `Disabled` (`setVisibilityResultMode:offset:`) in a pass
++     /// with no visibility result buffer.
++@@ -2804,7 +2805,7 @@ impl fmt::Display for Refusal {
+              ),
+              Refusal::ViewportNotFinite => f.write_str("a viewport field is NaN or infinite"),
+              Refusal::StencilAttachment => {
+@@ -139,8 +141,38 @@ index c5f23c8..bc997b1 100644
+              }
+              Refusal::NoVisibilityResultBuffer => {
+                  f.write_str("a visibility result mode is set in a pass without a visibility result buffer")
++diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
++index 17f13ae..b16436c 100644
++--- a/crates/metal2vulkan-runtime/src/pass.rs
+++++ b/crates/metal2vulkan-runtime/src/pass.rs
++@@ -677,6 +677,9 @@ pub(crate) struct Pass {
++     /// (`Pass::check`), each with its own load, store and clear.
++     pub(crate) depth: Option<Target>,
++     pub(crate) stencil: Option<Target>,
+++    /// The stencil attachment is the encoder's own, in a pass Metal gave none
+++    /// (`RenderCommandEncoder::own_stencil`).
+++    pub(crate) own_stencil: bool,
++     /// Metal's area: the smallest attachment's level, cut to `renderTargetWidth` and
++     /// `renderTargetHeight` where they are set. Every scissor, the default viewport and scissor,
++     /// the areas a draw fetches and the shadows are cut to it.
++@@ -711,6 +714,7 @@ impl Pass {
++             colors: Vec::new(),
++             depth: None,
++             stencil: None,
+++            own_stencil: false,
++             area: [0, 0],
++             reach: [0, 0],
++             samples: vk::SampleCountFlags::empty(),
++@@ -1055,6 +1059,7 @@ impl Pass {
++             colors,
++             depth,
++             stencil,
+++            own_stencil: false,
++             area: [u32::MAX; 2],
++             reach: [u32::MAX; 2],
++             samples: vk::SampleCountFlags::empty(),
+ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+-index e8e9dc7..3578135 100644
++index e8e9dc7..6c93d92 100644
+ --- a/crates/metal2vulkan-runtime/src/render.rs
+ +++ b/crates/metal2vulkan-runtime/src/render.rs
+ @@ -87,7 +87,7 @@ use crate::sampler::constexpr_notes;
+@@ -161,7 +193,28 @@ index e8e9dc7..3578135 100644
+  }
+  
+  /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
+-@@ -902,6 +904,8 @@ fn draws(
++@@ -274,14 +276,17 @@ pub(crate) struct RenderCompiled {
++ 
++ /// What the render encoder sets that a `VkPipeline` bakes: `setDepthClipMode:` and
++ /// `setTriangleFillMode:`, in `VkPipelineRasterizationStateCreateInfo`, which only
++-/// `VK_EXT_extended_dynamic_state3` makes dynamic, and the floor does not require it. The default
++-/// is Metal's, `Clip` and `Fill`.
++-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+++/// `VK_EXT_extended_dynamic_state3` makes dynamic, and the floor does not require it; and the
+++/// format of a stencil of the encoder's own. The default is Metal's, `Clip` and `Fill`.
+++#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
++ pub(crate) struct Raster {
++     /// `MTLDepthClipModeClamp`: `depthClampEnable`.
++     pub(crate) clamp: bool,
++     /// `MTLTriangleFillModeLines`: `polygonMode` `LINE`.
++     pub(crate) lines: bool,
+++    /// The format of the pass's stencil where that is the encoder's own (`Pass::own_stencil`),
+++    /// `UNDEFINED` elsewhere: content that names no stencil format names this one.
+++    pub(crate) stencil: vk::Format,
++ }
++ 
++ /// One of a content's main `VkPipeline`s ([`RenderCompiled::primary`],
++@@ -902,6 +907,8 @@ fn draws(
+          first_instance_zero: divided && !nonzero_first_instance,
+          patches: pipeline.graphics.tessellation.is_some(),
+          selects_viewport: pipeline.graphics.writes_viewport_index,
+@@ -170,27 +223,185 @@ index e8e9dc7..3578135 100644
+      };
+      Ok((draws, (numbered, constexprs)))
+  }
++@@ -1344,6 +1351,10 @@ impl RenderCompiled {
++         let raster = Raster {
++             clamp: raster.clamp,
++             lines: raster.lines && polygons,
+++            stencil: match self.fixed.stencil {
+++                vk::Format::UNDEFINED => raster.stencil,
+++                _ => vk::Format::UNDEFINED,
+++            },
++         };
++         let counters = &self.core.counters;
++         if polygons && raster == Raster::default() {
++@@ -1375,6 +1386,7 @@ impl RenderCompiled {
++     /// depth and stencil formats the pass's depth and stencil attachments', or none without one,
++     /// and its raster sample count the attachments'. With `Core::unused_attachments` the pass may
++     /// lack an attachment whose format the content names, as Metal's may: writes to it go nowhere.
+++    /// Content that names no stencil format renders into a pass whose stencil is the encoder's own.
++     pub(crate) fn renders_into(&self, pass: &Pass) -> bool {
++         let fixed = &self.fixed;
++         let format = |t: Option<&crate::pass::Target>| t.map(|t| t.attachment.format);
++@@ -1382,10 +1394,16 @@ impl RenderCompiled {
++         fixed.colors.len() == pass.colors.len()
++             && (fixed.colors.iter().zip(&pass.colors)).all(|(&f, t)| into(f, format(t.as_ref())))
++             && into(fixed.depth, format(pass.depth.as_ref()))
++-            && into(fixed.stencil, format(pass.stencil.as_ref()))
+++            && (into(fixed.stencil, format(pass.stencil.as_ref()))
+++                || pass.own_stencil && fixed.stencil == vk::Format::UNDEFINED)
++             && fixed.samples == pass.samples
++     }
++ 
+++    /// The stencil format the content's `VkPipeline`s name, `UNDEFINED` for none.
+++    pub(crate) fn stencil_format(&self) -> vk::Format {
+++        self.fixed.stencil
+++    }
+++
++     /// Prints what [`renders_into`](Self::renders_into) found apart, for the process's first four
++     /// draws refused by it, as `VkFormat` numbers: the error names no format.
++     #[cold]
++@@ -1501,7 +1519,10 @@ impl RenderCompiled {
++         let mut rendering = vk::PipelineRenderingCreateInfo::default()
++             .color_attachment_formats(&fixed.colors)
++             .depth_attachment_format(fixed.depth)
++-            .stencil_attachment_format(fixed.stencil);
+++            .stencil_attachment_format(match raster.stencil {
+++                vk::Format::UNDEFINED => fixed.stencil,
+++                own => own,
+++            });
++         let mut info = vk::GraphicsPipelineCreateInfo::default()
++             .flags(self.flags)
++             .push_next(&mut rendering)
+ diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+-index 31ecc41..1562fbc 100644
++index 31ecc41..fa55243 100644
+ --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
+ +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+-@@ -3468,7 +3468,13 @@ impl RenderCommandEncoder {
++@@ -110,14 +110,17 @@ use crate::render::{DrawPlace, Draws, Raster, RenderPipelineState, FRAGMENT, VER
++ use crate::ring::{Placed, CHUNK};
++ use crate::sampler::SamplerState;
++ use crate::shadow::{self, Area, Held};
++-use crate::texture::{StorageGap, Texture, TextureInner, TextureObject};
+++use crate::texture::{
+++    StorageGap, StorageMode, Texture, TextureDescriptor, TextureInner, TextureObject,
+++};
++ use crate::visibility::Results;
++ use ash::vk;
++ use metal2vulkan::bind::alpha_test_code;
++ use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
++ use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
++ use metal2vulkan::metal::{
++-    CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
+++    CullMode, DepthClipMode, IndexType, PixelFormat, PrimitiveType, TextureType, TextureUsage,
+++    TriangleFillMode, Winding,
++ };
++ use metal2vulkan::pipeline::PrecisionNote;
++ use std::sync::Arc;
++@@ -3414,6 +3417,83 @@ impl RenderCommandEncoder {
++         })
++     }
++ 
+++    /// Readies the stencil test of a draw in a pass without a stencil attachment, where Metal keeps
+++    /// a stencil of 0 for the pass. `false` for a draw that leaves nothing.
+++    fn stencil_ready(&mut self) -> Result<bool, Error> {
+++        let Some(state) = (self.pipeline.as_ref()).filter(|_| {
+++            self.tests.stencil && self.pass.stencil.is_none() && self.renders_into
+++        }) else {
+++            return Ok(true);
+++        };
+++        let compiled = &state.inner.compiled;
+++        let draws = &compiled.draws;
+++        match (self.tests.hidden_stencil(self.stencil_reference)).filter(|_| !draws.exports_stencil)
+++        {
+++            // Vulkan passes every fragment without an attachment, so nothing is needed.
+++            Some(true) => Ok(true),
+++            // The functions run all the same, which shows only in memory.
+++            Some(false) if !draws.writes_memory => Ok(false),
+++            _ => {
+++                let named = compiled.stencil_format();
+++                self.own_stencil(named).map(|()| true)
+++            }
+++        }
+++    }
+++
+++    /// Gives the pass a stencil attachment of its own, all 0 as no draw has changed it, of the
+++    /// format the draw's pipeline `named`: the rendering ends and begins again with it.
+++    ///
+++    /// Err: [`Refusal::StencilAttachment`] where Vulkan takes none in the pass;
+++    /// [`Gap::Draw`] of [`DrawKind::VisibilityResultInterrupt`]; as [`Device::new_texture`].
+++    ///
+++    /// [`Device::new_texture`]: crate::Device::new_texture
+++    fn own_stencil(&mut self, named: vk::Format) -> Result<(), Error> {
+++        let refused = || Error::Refused(Refusal::StencilAttachment);
+++        let pass = &self.pass;
+++        // Beside a depth attachment it must be that one's view, and beside a linear colour
+++        // attachment none renders (`linear_shape`).
+++        if pass.depth.is_some() || pass.colors.iter().flatten().any(|t| t.attachment.linear) {
+++            return Err(refused());
+++        }
+++        let unnamed = named == vk::Format::UNDEFINED;
+++        let mut d = TextureDescriptor::new(
+++            match (pass.samples == vk::SampleCountFlags::TYPE_1, pass.layers) {
+++                (true, 1) => TextureType::Type2D,
+++                (true, _) => TextureType::Type2DArray,
+++                (false, 1) => TextureType::Type2DMultisample,
+++                (false, _) => TextureType::Type2DMultisampleArray,
+++            },
+++            match unnamed || named == vk::Format::S8_UINT {
+++                true => PixelFormat::Stencil8,
+++                false => PixelFormat::Depth32FloatStencil8,
+++            },
+++            pass.reach[0],
+++            pass.reach[1],
+++        );
+++        d.sample_count = pass.samples.as_raw();
+++        d.array_length = pass.layers;
+++        d.usage = TextureUsage::RENDER_TARGET;
+++        d.storage_mode = StorageMode::Private;
+++        if self.results.counting() {
+++            return Err(self.interrupt_refused());
+++        }
+++        let mut own = RenderPassDescriptor {
+++            render_target_array_length: d.array_length,
+++            ..Default::default()
+++        };
+++        // A new texture reads 0.
+++        own.stencil_attachment.load_action = LoadAction::Load;
+++        own.stencil_attachment.texture = Some(self.building().device.new_texture(&d, None)?);
+++        let stencil = (Pass::check(&self.core, &own)?.stencil)
+++            .filter(|t| unnamed || t.attachment.format == named)
+++            .ok_or_else(refused)?;
+++        self.building().keep_texture(&stencil.texture);
+++        self.raster.stencil = stencil.attachment.format;
+++        self.pass.stencil = Some(stencil);
+++        self.pass.own_stencil = true;
+++        self.ordered()
+++    }
+++
++     /// A draw of `call` at `topology`, with primitive restart or not, of `instances` (the count
++     /// and the base instance) where the call is direct.
++     fn draw(
++@@ -3422,6 +3502,9 @@ impl RenderCommandEncoder {
++         call: Call<'_>,
++         instances: Option<[u32; 2]>,
++     ) -> Result<(), Error> {
+++        if !self.stencil_ready()? {
+++            return Ok(());
+++        }
++         let prof_on = self.building.as_ref().is_some_and(|b| b.cpu_prof.enabled);
++         let (prof_t0, prof_inner0) = if prof_on {
++             let b = self.building.as_ref().unwrap();
++@@ -3467,9 +3550,6 @@ impl RenderCommandEncoder {
++             compiled.tell_formats(&self.pass);
+              return gap(DrawKind::AttachmentFormats);
+          }
+-         if self.tests.stencil && self.pass.stencil.is_none() {
++-        if self.tests.stencil && self.pass.stencil.is_none() {
+ -            return Err(Error::Refused(Refusal::StencilAttachment));
+-+            // Vulkan passes every fragment here, so a test that does the same needs nothing. One
+-+            // that passes none leaves out the draw, unless a function's memory writes would go too.
+-+            match self.tests.hidden_stencil(self.stencil_reference) {
+-+                Some(true) if !draws.exports_stencil => {}
+-+                Some(false) if !draws.exports_stencil && !draws.writes_memory => return Ok(()),
+-+                _ => return Err(Error::Refused(Refusal::StencilAttachment)),
+-+            }
+-         }
++-        }
+          // The index buffer: its `VkBuffer`, the offset there, and the index type. An indirect
+          // draw's count is the GPU's, so its indices are checked to start inside the buffer: one
++         // index there.
+ diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+-index 741d516..538a51b 100644
++index 741d516..8c6d4d5 100644
+ --- a/crates/metal2vulkan-runtime/src/tests/draw.rs
+ +++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+ @@ -1315,22 +1315,32 @@ pub(crate) mod on_device {
+@@ -198,38 +409,52 @@ index 741d516..538a51b 100644
+              }
+  
+ -            // A stencil test in a pass without a stencil attachment is refused.
+-+            // Without a stencil attachment the test runs against a stencil of 0, which nothing
+-+            // may change: the reference is 0 again, so a draw passes, fails under 1, and a
+-+            // replacing one is refused.
+-             let plain = state(name, &device, &plain);
+-             let command_buffer = queue.command_buffer().expect("a command buffer");
+-             let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+-                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+-             draw(encoder.set_render_pipeline_state(&plain));
+-+            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+-+            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+-             draw(encoder.set_depth_stencil_state(Some(&equal)));
+-+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+-+            encoder.set_stencil_reference_value(1);
+-+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+-+            draw(encoder.set_depth_stencil_state(Some(&replace)));
+-             assert!(
+-                 matches!(
+-                     encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+-                     Err(Error::Refused(Refusal::StencilAttachment))
+-                 ),
++-            let plain = state(name, &device, &plain);
++-            let command_buffer = queue.command_buffer().expect("a command buffer");
++-            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
++-                .unwrap_or_else(|error| panic!("{name}: {error}"));
++-            draw(encoder.set_render_pipeline_state(&plain));
++-            draw(encoder.set_depth_stencil_state(Some(&equal)));
++-            assert!(
++-                matches!(
++-                    encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
++-                    Err(Error::Refused(Refusal::StencilAttachment))
++-                ),
+ -                "{name}: a stencil test without a stencil attachment"
+-+                "{name}: a stencil write without a stencil attachment"
+-             );
+-             encoder.end_encoding();
+-             run(name, &command_buffer);
+-+            let want = texels(|_, _| BLUE);
+-+            assert_eq!(read(&color, 4), want, "{name}: the passing draw alone");
++-            );
++-            encoder.end_encoding();
++-            run(name, &command_buffer);
+++            // Without a stencil attachment the test runs against a stencil of 0 the pass keeps,
+++            // whether the state names a stencil format or none: one that only compares passes, then
+++            // fails under 1; one that replaces marks the top half, which alone the last draw passes.
+++            for plain in [state(name, &device, &plain), stenciled] {
+++                let command_buffer = queue.command_buffer().expect("a command buffer");
+++                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+++                draw(encoder.set_render_pipeline_state(&plain));
+++                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+++                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+++                draw(encoder.set_depth_stencil_state(Some(&equal)));
+++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+++                encoder.set_stencil_reference_value(1);
+++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+++                draw(encoder.set_depth_stencil_state(Some(&replace)));
+++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+++                draw(encoder.set_depth_stencil_state(Some(&equal)));
+++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+++                encoder.end_encoding();
+++                run(name, &command_buffer);
+++                let want = texels(|_, y| match y {
+++                    0..4 => WHITE,
+++                    _ => BLUE,
+++                });
+++                assert_eq!(read(&color, 4), want, "{name}: the pass's own stencil");
+++            }
+              println!("{name}: the stencil marks and tests");
+          });
+      }
+ diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+-index 7c08be3..9413e77 100644
++index 7c08be3..3caa0a4 100644
+ --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
+ +++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+ @@ -87,6 +87,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+@@ -240,8 +465,17 @@ index 7c08be3..9413e77 100644
+      }
+  }
+  
++@@ -1477,7 +1478,7 @@ mod on_device {
++             // are queried with the execution's pipeline).
++             let clamped = Raster {
++                 clamp: true,
++-                lines: false,
+++                ..Raster::default()
++             };
++             let other = ok(
++                 name,
+ diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+-index d7ed8e7..3d86b7f 100644
++index d7ed8e7..f6a8c7d 100644
+ --- a/docs/REFUSALS.md
+ +++ b/docs/REFUSALS.md
+ @@ -309,7 +309,7 @@ Columns:
+@@ -249,7 +483,16 @@ index d7ed8e7..3d86b7f 100644
+  | `ArgumentPlace` | An indirect dispatch's arguments, an indexed draw's indices, or a visibility result, at a byte of the allocation the buffer's block lies in (its... | every device (a public call's own check of its arguments) | `ours`: `vkCmdDispatchIndirect` reads its arguments at a multiple of 4 in the `VkBuffer`, `vkCmdBindIndexBuffer` takes indices at a multiple of their size in the memory, and `vkCmdCopyQueryPoolResults` writes 64-bit results at a multiple of 8, `VUID-vkCmdCopyQueryPoolResults-flags-00823`; a Metal buffer starts at an aligned address, so Metal's offset rules alone keep each aligned there | 4: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` (+2) | `-` |
+  | `ViewportNotFinite` | A viewport with a field that is NaN or infinite (but its origin's x, which draws nothing) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops a NaN or infinite origin; the other fields are taken by the same rule | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)` | `-` |
+ -| `StencilAttachment` | A draw under a depth-stencil state that tests the stencil, in a pass without a stencil attachment | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a hidden stencil of 0 that the runtime does not keep | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
+-+| `StencilAttachment` | A draw in a pass without a stencil attachment under a depth-stencil state that changes the stencil, whose faces' tests differ, or that passes nothing while a function writes memory; or a tested draw whose fragment function writes `[[stencil]]`. Any other test runs as Metal's | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a hidden stencil of 0 that the runtime does not keep | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
+++| `StencilAttachment` | A draw whose stencil test needs a stencil in a pass that has no stencil attachment and cannot be given one: beside a depth attachment, or a linear colour attachment. Any other such draw runs as Metal's | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a stencil of 0 that the pass keeps | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (own_stencil)` | `-` |
+  | `NoVisibilityResultBuffer` | A visibility result mode but `Disabled` (`setVisibilityResultMode:offset:`) in a pass with no visibility result buffer | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `setVisibilityResultMode(_:offset:)`: "To create a render pass that can enable visibility testing, assign an MTLBuffer instance to the visibilityResultBuffer property of an MTLRenderPassDescriptor" | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
+  | `VisibilityResultOffset` | A visibility result mode but `Disabled` at an offset that is not a multiple of 8, or whose 8 bytes run past the visibility result buffer | every device (a public call's own check of its arguments) | `metal-documented`: `MTLRenderCommandEncoder.h`: "offset must be a multiple of 8"; Apple's page for `visibilityResultBuffer`: "The GPU stores visibility results as 64-bit integers, so you need to reserve 8 bytes for each visibility result" | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
+  | `VisibilityResultOffsetTaken` | A visibility result mode but `Disabled` at an offset a mode of the encoder took before, `Disabled` between them or not | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `setVisibilityResultMode(_:offset:)`: "You can set a specific offset value only once per render pass"; Metal's validation stops it, "using the same offset (0) in the visibility buffer twice in the same command encoder is not allowed", an Apple M3 Max, macOS 27.0.1, the conformance case `visibility-counting-revisit`, where plain Metal adds the later draws to the result | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
++@@ -605,7 +605,7 @@ Each refusal's sites, with the function that builds it.
++ - `rt:Refusal::TessellationFactorOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_tessellation_factor_buffer)`
++ - `rt:Refusal::ArgumentPlace`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
++ - `rt:Refusal::ViewportNotFinite`: `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)`
++-- `rt:Refusal::StencilAttachment`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`
+++- `rt:Refusal::StencilAttachment`: `crates/metal2vulkan-runtime/src/render_encoder.rs (own_stencil)`
++ - `rt:Refusal::NoVisibilityResultBuffer`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
++ - `rt:Refusal::VisibilityResultOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
++ - `rt:Refusal::VisibilityResultOffsetTaken`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
