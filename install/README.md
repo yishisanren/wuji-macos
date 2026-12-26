@@ -1,5 +1,12 @@
 # 安装说明
 
+> [!CAUTION]
+> **必须先解锁 Bootloader（BL）才能安装。解锁会清空平板上的所有数据，请先备份。**
+>
+> 在 Fastboot 模式下运行 `fastboot getvar unlocked`，只有看到 `unlocked: yes` 才能继续。未解锁、查不到结果或不确定时，请立即停止。
+>
+> **不要强行刷写，也不要在系统仍有改动时回锁。平板一旦变砖，可能无法恢复。**
+
 照这份步骤，用一台 Windows、macOS 或 Linux 电脑就能把 macOS 27.3（26C5035r）装到联想拯救者 Y700（TB324ZC，代号 wuji，SM8850-AC）上。发布包已经带了编好的通用内核底座、GPL 内核组件和配套程序，不需要自己编内核。
 
 开始之前先看 [README](../README.md) 的「动手之前」。如果让 AI 助手代操作，直接把 [AGENTS.md](../AGENTS.md) 交给它。
@@ -11,7 +18,7 @@
 ### 1. 平板前提
 
 - 型号为 **TB324ZC**（16 GB + 512 GB 已实机验证；12 GB / 24 GB 按推算支持、未实测，脚本会在启动前按内存布局核对，认不出即拒绝）。
-- **已解锁引导程序（Bootloader）**：解锁会清空平板全部数据，也可能影响保修，请先完整备份安卓数据。脚本不代解锁，真实状态只认 `fastboot getvar unlocked` 返回 `yes`。
+- **先核实 Bootloader 已解锁。** 电脑只连这台平板。装好下文的 platform-tools 后，先在 Fastboot 模式下检查解锁状态，确认后回到安卓再运行第 1 步。打开「OEM 解锁」或取得 root 都不能代替检查。0.2.0 要到第 5 步才会用 Fastboot 复查，第 3 步就会向平板写入文件。
 - **已在安卓取得 root**（Magisk 或 KernelSU），并授予 `Shell` root 权限。本仓库不提供 root 工具。
 - **平板空间**。12 GB + 256 GB、16 GB + 512 GB、24 GB + 1 TB 这几种配置，都根据安卓当前的可用空间来选数据盘。数据盘可选 64、96、128 或 256 GiB。预检时系统文件按 18 GiB 估算，安装时另需 64 MiB 临时空间，给安卓至少留 8 GiB。最小的 64 GiB 数据盘建议准备 91 GiB 空闲空间。
 - **USB 接线**：数据线插平板**长边左侧**的 USB 口，直接连电脑，不经过集线器。
@@ -116,7 +123,7 @@ python3 REL/install/5-boot.py --release REL --work WORK
 python3 REL/install/5-boot.py --release REL --work WORK
 ```
 
-进到 macOS 后就可以拔掉数据线。日常镜像不会每天自动重启。每次开机前 `5-boot.py` 会按平板当前时钟对时。
+进到 macOS 后就可以拔掉数据线。日常使用时，macOS 不会每隔 24 小时自动重启。每次开机前 `5-boot.py` 会按平板当前时钟对时。
 
 ## 四、可选：安装中文九宫格数据包
 
