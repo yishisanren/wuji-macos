@@ -496,16 +496,17 @@ def inspect_tablet(ns, rel, m):
 
 
 FIRMWARE_DIRS = '/odm/firmware', '/vendor/firmware'      # Android systems for this tablet differ in which of the two holds a file
+OPTIONAL_FIRMWARE = {'qcom/video/vpu40_2v.mbn'}          # Missing video only loses hardware decoding; do not block installation.
 
 
 def read_firmware(release):
-    """(name, expected digest, data) of each file in config/firmware.tsv. What its listed path does not give may be in FIRMWARE_DIRS, where only the expected content counts."""
+    """((name, expected digest, data), optional missing paths) from firmware.tsv; other missing files stay fatal."""
     tsv = release / 'config/firmware.tsv'
     if not tsv.is_file(): fail('RELEASE_INVALID', f'发布包缺少 {tsv}', '确认 --release 指向完整发布包')
     def read(at):
         r = su(f'cat {at}', binary=True, check=False)
         return b'' if r.returncode else r.stdout
-    found, missing = [], []
+    found, missing, optional_missing = [], [], []
     for line in tsv.read_text(encoding='utf-8').splitlines():
         if not line.strip() or line.startswith('#'): continue
         path, name, want = line.strip().split('\t')
@@ -521,10 +522,13 @@ def read_firmware(release):
                 found.append((name, want, data))
                 break
             wrong.append(at)
-        else: missing.append(path + ''.join(f'\n    {at} 有同名文件，内容不符，没有使用' for at in wrong))
+        else:
+            detail = path + ''.join(f'\n    {at} 有同名文件，内容不符，没有使用' for at in wrong)
+            if name in OPTIONAL_FIRMWARE: optional_missing.append(name)
+            else: missing.append(detail)
     if missing:
         fail('FW_MISSING', f'有 {len(missing)} 个固件没有读到:\n  ' + '\n  '.join(missing), '检查连接和 root 权限，确认平板是 TB324ZC、安卓系统完整，再重试一次。仍然缺就停下，不要从别处拷固件，带上这份清单和安卓版本提 issue')
-    return found
+    return found, optional_missing
 
 
 def check_live(release, m):

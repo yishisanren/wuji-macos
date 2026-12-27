@@ -129,7 +129,7 @@
     ],
     "early_security_init": "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4",
     "kernel_base": "kernel/kernel-base.macho",
-    "prelinked_sha256": "a591eb2c06a07776583f105d63b17cc2a44fc2d627c3ff599ae31b910f8f0adf",
+    "prelinked_sha256": "336bddfa394a6190202bd961729064537c99a8bad0239f7d0e8116e9fbd800cc",
     "roots": [
       "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
       "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless",

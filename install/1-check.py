@@ -5,7 +5,7 @@ from __future__ import annotations
 import re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wuji_common import (cli, DATA_TIERS, GIB, adb, args, fail, read_firmware, release_json, sha256, su, tool, inspect_tablet,
+from wuji_common import (cli, DATA_TIERS, GIB, adb, args, check_android_root, fail, read_firmware, release_json, sha256, su, tool, inspect_tablet,
     record, command, staging, system_sizes, tablet_free, choose_data_gib,
     ANDROID_RESERVE, REHEARSAL)
 
@@ -38,6 +38,35 @@ def options(parser):
     group.add_argument('--list-data-sizes', action='store_true', help='只列出可选大小和安卓预计剩余空间')
 
 
+SENSORS_PROBE = ("[ -s /vendor/etc/sensors/sns_reg_config ] && [ -s /sys/devices/soc0/soc_id ] && "
+                 "find -L /vendor/etc/sensors/config -type f -name '*.json' -exec echo sensors-config \\; -quit && "
+                 "find -L /mnt/vendor/persist/sensors/registry/registry -type f -exec echo sensors-registry \\; -quit")
+MODEM_PROBE = ("find -L /vendor/firmware_mnt/image -type f -name 'modem.*' -exec echo modem \\; -quit && "
+               "find -L /vendor/firmware_mnt/image -type f -name 'modem_dtb.*' -exec echo modem-dtb \\; -quit && "
+               "find -L /vendor/firmware_mnt/image -type f -name 'ipa_fws.*' -exec echo ipa-fws \\; -quit && "
+               "find -L /vendor/firmware_mnt/image/modem_pr -type f -exec echo modem-pr \\; -quit && "
+               "find -L /vendor/firmware_mnt/image/modem_oem -type f -exec echo modem-oem \\; -quit")
+
+
+def _source_present(cmd, items):
+    for _ in range(2):
+        r = su(cmd, check=False)
+        if not r.returncode and len(r.stdout.splitlines()) == items: return True
+        check_android_root()      # do not misreport a dropped connection or lost root as a missing source
+    return False
+
+
+def _check_extra_sources(video_missing):
+    missing = []
+    if video_missing:
+        missing.append('提示: 缺少视频固件 qcom/video/vpu40_2v.mbn，H.264/HEVC 硬件解码不可用，仍可继续安装')
+    if not _source_present(SENSORS_PROBE, 2):
+        missing.append('提示: 缺少传感器注册表源文件，自动旋转和自动亮度不可用，仍可继续安装')
+    if not _source_present(MODEM_PROBE, 5):
+        missing.append('提示: 缺少基带固件或配置（qcom/modem/），移动网络不可用，仍可继续安装')
+    print('\n'.join(missing) if missing else '附加固件源 OK: 视频、传感器、基带都在')
+
+
 def main():
     ns = args('只读体检：工具、平板型号、root、内存规则与空间', options, lock=False)
     _check_tools()
@@ -51,7 +80,8 @@ def main():
     print('真实解锁状态将在第 5 步用 fastboot getvar unlocked 确认')
     m = record(ns.work, optional=True)
     _, _, _, data_gib = inspect_tablet(ns, rel, m)
-    firmware = read_firmware(ns.release)
+    firmware, video_missing = read_firmware(ns.release)
+    _check_extra_sources(video_missing)
     other = [name for name, want, data in firmware if sha256(data) != want]      # never a graphics file, those stop above
     print(f'已读到 {len(firmware)} 个固件，其中 {len(other)} 个非图形固件与清单不同，第 3 步会使用平板原文件：\n  ' + '\n  '.join(other) if other
           else f'固件 OK: {len(firmware)} 个都在')

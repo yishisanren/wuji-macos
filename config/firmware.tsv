@@ -84,3 +84,4 @@
 /vendor/firmware_mnt/image/adsp_dtb.b02	qcom/adsp/adsp_dtb.b02	03e6d369a562ddf558522583de937c63edf914a73fedd8858fe87b2bb06f3954
 /vendor/firmware_mnt/image/adsp_dtb.mdt	qcom/adsp/adsp_dtb.mdt	4ea26bc8d5ddd843526d5fdb6465d9442e78dee2018e06ec3606aaac74cad0bb
 /vendor/firmware/aw882xx_acf.bin	audio/aw882xx_acf.bin	adb968a510977bd6738c6cc40e336c5ef3cae9d57e4a918a7db1da9d1add1fa5
+/vendor/firmware/vpu40_2v.mbn	qcom/video/vpu40_2v.mbn	f7a2d241eadb6d44e0e9b3d9c0d5560a9305abab6cf01663e7945ef755452d20

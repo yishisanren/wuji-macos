@@ -15,6 +15,79 @@ from wuji_common import BLOCK, MIB, atomic_write, discard, fail, replace_file, s
 
 RESEED_NAME = b'random-seed'.ljust(32, b'\0') + struct.pack('<I', 256)
 
+
+def build_sensors_registry(files):
+    """Build OPDSNSR2 and its manifest from {device-relative POSIX path: bytes}."""
+    # Device path prefix -> archive path prefix, first match; keep in sync with WujiSnsCore.c.
+    RULES = (
+        ("mnt/vendor/persist/sensors/registry/registry/", "sensors/registry/"),
+        ("mnt/vendor/persist/sensors/registry/", "sensors/regroot/"),
+        ("vendor/etc/sensors/", "sensors/"),
+        ("odm/etc/", "odm/"),
+        ("sys/devices/soc0/", "socinfo/"),
+    )
+    items, source = {}, {}
+    for real in sorted(files):
+        name = next((v + real[len(d):] for d, v in RULES if real.startswith(d)), None)
+        if name is None:
+            raise ValueError(f"错误：不认识的路径 {real}")
+        if name in items:
+            raise ValueError(f"错误：{real} 和 {source[name]} 映射到同一个名字 {name}")
+        if len(name.encode()) >= 120:
+            raise ValueError(f"错误：归档路径超过 119 字节：{name}")
+        items[name], source[name] = files[real], real
+
+    def count(prefix, suffix=""):
+        return sum(n.startswith(prefix) and n.endswith(suffix) for n in items)
+
+    for what, ok in (("/vendor/etc/sensors/sns_reg_config", "sensors/sns_reg_config" in items),
+                     ("/vendor/etc/sensors/config/*.json", count("sensors/config/", ".json")),
+                     ("persist 里解析好的注册表", count("sensors/registry/")),
+                     ("/sys/devices/soc0/soc_id", items.get("socinfo/soc_id", b"").strip())):
+        if not ok:
+            raise ValueError(f"错误：缺 {what}")
+    for n in ("sensors/config/json.lst", "sensors/regroot/sns_reg_version", "sensors/regroot/parsed_file_list.csv"):
+        if n not in items:
+            print(f"注意：设备上没有 {n}，没有代造")
+    if len(items) > 4096:
+        raise ValueError(f"错误：{len(items)} 个文件，超过 4096")
+
+    names = sorted(items, key=str.encode)          # The kernel's binary search is bytewise.
+    at = 16 + 128 * len(names)
+    table, data = b"", b""
+    for n in names:
+        blob = items[n]
+        table += struct.pack("<120sII", n.encode(), at + len(data), len(blob))
+        data += blob + bytes(-len(blob) % 4)
+    pack = struct.pack("<8sII", b"OPDSNSR2", len(names), at + len(data)) + table + data
+    if len(pack) > 32 << 20:
+        raise ValueError("错误：归档超过 32 MiB，wuji_audio_file 读不了")
+
+    # Read back every table entry against the source bytes.
+    _, n, total = struct.unpack_from("<8sII", pack)
+    assert n == len(names) and total == len(pack)
+    for i, want in enumerate(names):
+        path, off, size = struct.unpack_from("<120sII", pack, 16 + 128 * i)
+        assert path.rstrip(b"\0").decode() == want and pack[off:off + size] == items[want]
+    manifest = (f"# sensors_registry.bin {len(pack)} 字节 sha256 {hashlib.sha256(pack).hexdigest()}\n# sha256 字节数 归档路径 设备路径\n"
+                + "".join(f"{hashlib.sha256(items[n]).hexdigest()} {len(items[n])} {n} /{source[n]}\n" for n in names))
+    return pack, manifest, names
+
+
+def write_sensors_registry(stage: Path, out: Path):
+    """Shared pull-registry.sh --pack entry; output text and bytes stay compatible."""
+    files = {p.relative_to(stage).as_posix(): p.read_bytes() for p in sorted(stage.rglob("*")) if p.is_file()}
+    pack, manifest, names = build_sensors_registry(files)
+    out.mkdir(parents=True, exist_ok=True)
+    for old in ("sensors_registry.bin", "sensors_registry.manifest.txt"):
+        discard(out / old)
+    (out / "sensors_registry.bin").write_bytes(pack)
+    (out / "sensors_registry.manifest.txt").write_text(manifest, encoding="utf-8")
+    count = lambda prefix, suffix="": sum(n.startswith(prefix) and n.endswith(suffix) for n in names)
+    print(f"{out / 'sensors_registry.bin'}: {len(names)} 个文件，{len(pack)} 字节，sha256 {hashlib.sha256(pack).hexdigest()}")
+    print(f"  config {count('sensors/config/')}，解析好的注册表 {count('sensors/registry/')}，odm {count('odm/')}，socinfo {count('socinfo/')}")
+
+
 # === PORTED-START ===
 
 

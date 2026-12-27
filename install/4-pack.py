@@ -83,7 +83,7 @@ def _collect_addon(release: Path, fw_dir: Path) -> list[tuple[str, int, bytes]]:
     tsv, allow_fw = release / 'config/firmware.tsv', None
     if tsv.is_file():
         allow_fw = {ln.split('\t')[1] for ln in tsv.read_text(encoding='utf-8').splitlines() if ln.strip() and not ln.startswith('#')}
-        allow_fw |= {'audio/aw882xx-34.txt', 'audio/aw882xx-37.txt'}
+        allow_fw |= {'audio/aw882xx-34.txt', 'audio/aw882xx-37.txt', 'sensors/sensors_registry.bin'}
     for p in sorted(x for x in fw_dir.rglob('*') if x.is_file()):
         rel = p.relative_to(fw_dir).as_posix()
         if rel.startswith('wuji-gpu/') or p.name in ('aw882xx_acf.bin', 'wlan_mac.bin', 'warnings.txt') or p.suffix.lower() in ('.acf', '.acdb'): continue
@@ -98,7 +98,10 @@ def _probe_rtc_offset(tab_dir: Path, explicit: int | None) -> int | None:
         if not 0 < explicit <= 0xffffffff: fail('ARGS_INVALID', f'--rtc-offset 超出 u32 范围: {explicit}', '提供有效秒数')
         return explicit
     cached = tab_dir / 'rtc-offset'
-    if cached.is_file() and (t := cached.read_text(encoding='utf-8').strip()).isdigit() and 0 < int(t) <= 0xffffffff: return int(t)
+    try:
+        if cached.is_file() and (t := cached.read_text(encoding='utf-8').strip()).isdigit() and 0 < int(t) <= 0xffffffff: return int(t)
+    except UnicodeDecodeError:
+        pass                     # a corrupt time record is the same as no record
     return None
 
 def _prompt_account(release: Path) -> bytes:

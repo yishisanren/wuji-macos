@@ -11,14 +11,14 @@
 
 > 我还没按这份说明在真机上从头到尾装过一遍。我只在自己这台 **16 GB + 512 GB** 的平板上日常使用。**12 GB、24 GB 内存的平板和 Windows 电脑我都没试过**，macOS 电脑也没连着平板完整装过一遍。
 >
-> **新装后，视频硬件解码、自动旋转、自动亮度和移动网络（实体卡、eSIM 都不行）用不了**。它们在我的平板上能用，是因为我以前手工往 macOS 里放过固件。安装脚本还不会取这些文件，第 1 步体检也不会提示缺少。0.2.0 也一样，升级到 0.3.0 后还是用不了。装好后会怎样，见 [README](../README.md#使用限制和已知问题)。
+> 视频、传感器和移动网络固件由安装脚本从你的平板提取。视频硬件解码、自动旋转和自动亮度第一次进 macOS 时就该能用，移动网络还要在 macOS 里运行一次导入脚本再重启。这三组固件从平板上取出来这一步，我在自己的平板上跑过，取到的内容和平板上的一致；导入移动网络固件、从旧版升级和全新安装还没在平板上走过。
 
 ## 一、准备工作
 
 ### 1. 平板前提
 
 - 型号为 **TB324ZC**。启动前脚本会核对内存布局，认不出就拒绝启动。
-- **安卓系统**：我这台装的是移植过来的 vivo 系统，要用的固件都在上面核对过。联想原装系统把固件放在哪个目录，我没核过。第 1 步会先查，缺哪个就列出来，停下不装。
+- **安卓系统**：我这台装的是移植过来的 vivo 系统，要用的固件都在上面核对过。联想原装系统把固件放在哪个目录，我没核过。第 1 步会先查：缺开机要用的固件会停下；缺视频、传感器或移动网络固件只给提示，不影响继续安装。
 - **Bootloader 已解锁**：进 Fastboot 运行 `fastboot getvar unlocked`，显示 `unlocked: yes` 才算。第 5 步也会自动检查。
 - **USB 调试与 root**：在安卓里开启 USB 调试，解锁屏幕后允许这台电脑调试；取得 root（Magisk 或 KernelSU）并给 `Shell` 授予 root 权限。本仓库不提供 root 工具。想装开机菜单的，root 时只能改 `init_boot`，不能改启动分区（boot）；`init_boot` 的改动不影响菜单。
 - **平板空间**：数据盘有 64、96、128、256 GiB 四种，能选哪几种看安卓还剩多少空间。除数据盘外，系统文件约占 18 GiB，安装临时用 64 MiB，另给安卓留 8 GiB，选最小的 64 GiB 建议先空出 91 GiB。
@@ -39,17 +39,17 @@
 
 ### 3. 下载发布包
 
-从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载同一版本的 `wuji-macos-bundle-0.3.0.tar` 和 `SHA256SUMS`，在下载目录核对 SHA-256：
+从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载同一版本的 `wuji-macos-bundle-0.3.1.tar` 和 `SHA256SUMS`，在下载目录核对 SHA-256：
 
 | 系统 | 计算 SHA-256 |
 |---|---|
-| Windows PowerShell | `Get-FileHash .\wuji-macos-bundle-0.3.0.tar -Algorithm SHA256` |
-| macOS | `shasum -a 256 wuji-macos-bundle-0.3.0.tar` |
-| Linux | `sha256sum wuji-macos-bundle-0.3.0.tar` |
+| Windows PowerShell | `Get-FileHash .\wuji-macos-bundle-0.3.1.tar -Algorithm SHA256` |
+| macOS | `shasum -a 256 wuji-macos-bundle-0.3.1.tar` |
+| Linux | `sha256sum wuji-macos-bundle-0.3.1.tar` |
 
-与 `SHA256SUMS` 中同名文件那行的 64 位摘要逐位核对（忽略大小写），不同就停下。确认一致后，新建空目录 `REL`，运行 `tar -xf wuji-macos-bundle-0.3.0.tar -C REL`，再打开 `REL/install/README.md` 继续。
+与 `SHA256SUMS` 中同名文件那行的 64 位摘要逐位核对（忽略大小写），不同就停下。确认一致后，新建空目录 `REL`，运行 `tar -xf wuji-macos-bundle-0.3.1.tar -C REL`，再打开 `REL/install/README.md` 继续。
 
-`REL` 是解压后的发布包目录。首次安装时，新建一个空目录作为 `WORK`。续装或从 0.2.0 升级时，沿用原来的 `WORK`。下面命令里的 `REL`、`WORK` 都换成你自己的完整路径。
+`REL` 是解压后的发布包目录。首次安装时，新建一个空目录作为 `WORK`。续装或从 0.2.0、0.3.0 升级时，沿用原来的 `WORK`。下面命令里的 `REL`、`WORK` 都换成你自己的完整路径。
 
 - `REL` 和 `WORK` 放在简单路径下，**不能含英文逗号**，也不要含 `$` 等会被命令行展开的特殊字符；路径含空格时把完整参数用引号括起来。
 - **`WORK` 要长期保留**，以后开机和卸载都要用到；不要把 `WORK` 里的文件传到网上。提 issue 要附日志时，只传 `WORK/logs/` 里的日志。报错全文和日志贴出去之前，都先遮掉用户名、个人目录、设备号、序列号、网络名和内网地址。
@@ -70,11 +70,11 @@
 python3 REL/install/1-check.py --release REL --work WORK
 ```
 
-脚本会核对发布包、电脑工具、平板型号、root 权限和内存布局，再把要用的固件从平板上读一遍，缺了就列出文件名并停下。图形固件和清单不同也会停下；其他固件不同只列出名字，第 3 步照用平板上的原文件。如果打印「警告：安卓报告未解锁」，以 Fastboot 的 `unlocked` 为准，是 `yes` 就继续，后面几步出现这句也一样。初次安装时会列出能装下的数据盘容量及装完后安卓预计剩余空间（如安卓可用 150 GiB 时，选 64 GiB 约剩 68 GiB，选 96 GiB 约剩 36 GiB）。
+脚本会核对发布包、电脑工具、平板型号、root 权限和内存布局，再把开机要用的固件从平板上读一遍。缺了就列出文件名并停下；图形固件和清单不同也会停下，其他固件不同只列出名字，第 3 步照用平板上的原文件。同时会检查视频、传感器和基带固件，三组都在时显示「附加固件源 OK: 视频、传感器、基带都在」；缺哪组会提示对应功能用不了，不影响继续安装。如果打印「警告：安卓报告未解锁」，以 Fastboot 的 `unlocked` 为准，是 `yes` 就继续，后面几步出现这句也一样。初次安装时会列出能装下的数据盘容量及装完后安卓预计剩余空间（如安卓可用 150 GiB 时，选 64 GiB 约剩 68 GiB，选 96 GiB 约剩 36 GiB）。
 
 输入容量数字按回车，或输入 `q` 退出。**建好后不能直接改大小。** 照脚本打印的下一条命令走，容量会自动带上；如果漏了 `--data-gib`，第 3 步会在终端里再问一次（非交互终端会报 `DATA_TIER` 停下），不会悄悄换大小。只想看可选容量可在末尾加 `--list-data-sizes`；已选好可用 `--data-gib N` 指定，第 1 到第 4 步保持同一个值。续装沿用原 `WORK`。
 
-已经装好、这次只从 0.2.0 升级的，直接做[第四节](#四从-020-升级)，不用从第 1 步重来。
+已经装好、这次只从 0.2.0 或 0.3.0 升级的，直接做[第四节](#四从-020-或-030-升级)，不用从第 1 步重来。
 
 ### 第 2 步：下载并合成 macOS 系统盘
 
@@ -92,7 +92,9 @@ python3 REL/install/2-fetch.py --release REL --work WORK
 python3 REL/install/3-tablet.py --release REL --work WORK
 ```
 
-从你的平板提取图形、Wi-Fi、蓝牙和音频固件（图形的四个固件文件哈希必须对上，其他固件对不上只给警告，照用平板上的原文件）。清单里写的位置读不到，脚本就到 `/odm/firmware` 和 `/vendor/firmware` 找同名文件，内容和清单一致才用。取完固件，脚本先在 `/data/unixnu/` 分配并固定盘文件，再用 64 MiB 试验文件演练一次按物理位置直接写入，前后最多抽查 40 个 APK 看有没有被写坏（抽查没问题也不能保证其他文件没受损）。演练通过后才写入系统内容并建好空的数据盘。
+从你的平板提取图形、Wi-Fi、蓝牙、音频、视频和传感器固件（图形的四个固件文件哈希必须对上，其他固件对不上只给警告，照用平板上的原文件）。清单里写的位置读不到，脚本就到 `/odm/firmware` 和 `/vendor/firmware` 找同名文件，内容和清单一致才用。基带固件和配置会单独打成 `WORK/tablet/modem-firmware.tgz`，权限只给本人，不放进启动镜像；视频、传感器或基带哪项没找到会给警告并跳过。
+
+提取完会显示文件数、字节数和核对结果。取完固件，脚本先在 `/data/unixnu/` 分配并固定盘文件，再用 64 MiB 试验文件演练一次按物理位置直接写入，前后最多抽查 40 个 APK 看有没有被写坏（抽查没问题也不能保证其他文件没受损）。演练通过后才写入系统内容并建好空的数据盘。原磁盘已经装好的，显示「磁盘已完成，未写盘」，不会重新分配或清空数据。
 
 **建好后不要移动、复制、改名或手动删除平板 `/data/unixnu/` 下的文件。** 文件在存储芯片上的位置一变，macOS 再写数据就会写坏安卓数据；脚本在启动前会核对位置，对不上就拒绝启动。
 
@@ -136,11 +138,25 @@ python3 REL/install/5-boot.py --release REL --work WORK
 
 以后用电脑临时启动，平板开着安卓、插上数据线，只跑上面这第二条命令即可。进到 macOS 后就可以拔线。`5-boot.py` 能读到有效时间时，会顺便给 macOS 对时。
 
+### 移动网络固件导入
+
+视频硬件解码、自动旋转和自动亮度不用另跑脚本。移动网络要多做一步：把 `WORK/tablet/modem-firmware.tgz` 和 `REL/install/modem-install.sh` 放进 macOS 的同一个目录，和九宫格数据包一样，用 U 盘（插短边尾部的 USB 口）或局域网传过去。解锁屏幕，在终端进入那个目录，运行：
+
+```sh
+sudo /bin/bash modem-install.sh install modem-firmware.tgz
+```
+
+成功会显示「已放好并回读一致」。同一包重复运行会显示「已经放好」，不改文件。然后重启 macOS，移动网络才会生效。可以这样复核：
+
+```sh
+sudo /bin/bash modem-install.sh status
+```
+
 平板 `/data/unixnu/` 里的磁盘文件始终不要移动、复制、改名或重建（装了开机菜单和安卓保护也一样）。如果动过磁盘文件、清空过数据或出现 `EXTENT_DRIFT`、`USERDATA_MISMATCH`，详见下方[什么时候不能直接从菜单进 macOS](#什么时候不能直接从菜单进-macos)。更新过安卓或换过槽位的，等系统更新完成、恢复 root，确认平板上的磁盘文件和原 `WORK` 都完整，再依次重跑第 3、4、5 步。以前进过 macOS 的，第 4、5 步都不加 `--first`。想继续用菜单的，再按[安卓更新、刷机或切槽之后](#安卓更新刷机或切槽之后)重建。
 
 ### 关机和重启
 
-- 在 macOS 里点「关机」，平板会重新启动，不会关机。要关机，先点苹果菜单「重新启动」回安卓，再在安卓里关。装了开机菜单的，重启后在菜单里选 Android。
+- 在 macOS 里点「关机」能正常关机，我在自己的平板上试过。
 - 没插线开机，从开机菜单进了 macOS，之后再接 USB 设备都用不了：U 盘没反应；接显示器有画面，但接在显示器上的键盘、鼠标和有线网用不了；接电脑线只充电，电脑认不到平板。要用 USB，先插上电脑线，从苹果菜单点一次「重新启动」，再进 macOS。我只用电脑线试过，这样重启后电脑能认到平板。
 
 ### 登录后自动打开应用
@@ -157,26 +173,36 @@ f=~/"Library/Application Support/UniXNU/session-restore-config.plist"; if [ -e "
 plutil -replace Enabled -bool true ~/"Library/Application Support/UniXNU/session-restore-config.plist"
 ```
 
-## 四、从 0.2.0 升级
+<a id="四从-020-升级"></a>
 
-原来的磁盘已装好、安卓版本和槽位没变，就沿用原 `WORK`，不用重装，原来的数据也会保留。这套步骤我还没在真机上走过，动手前先备份 macOS 里的重要文件。下载并校验解压 0.3.0 发布包（下面记作 `新REL`）。
+## 四、从 0.2.0 或 0.3.0 升级
 
-**已经进过 macOS 桌面的**，用新包重跑第 4 步和第 5 步，两条都不加 `--first`：
+原来的磁盘已装好、安卓版本和槽位没变，就沿用原 `WORK`，不用重装，也不会清空 macOS 里的数据。从 0.2.0 和 0.3.0 升级的步骤相同。这套步骤我还没在真机上走过，动手前先备份 macOS 里的重要文件。下载并校验解压 0.3.1 发布包（下面记作 `新REL`）。
+
+**已经进过 macOS 桌面的**，用新包依次重跑第 3、4、5 步，都不加 `--first`。第 3 步会重新提取三组固件，生成或更新 `原WORK/tablet/modem-firmware.tgz`；原磁盘完整时会显示「磁盘已完成，未写盘」：
+
+```sh
+python3 新REL/install/3-tablet.py --release 新REL --work 原WORK
+```
+
+第 4 步重新生成日常启动镜像，视频和传感器固件会随镜像装入并完成自检：
 
 ```sh
 python3 新REL/install/4-pack.py --release 新REL --work 原WORK
 ```
 
-上一步通过、平板在安卓桌面且接好数据线后运行：
+上一步通过、平板在安卓桌面且接好数据线后，运行第 5 步启动 macOS，不会清空原有数据：
 
 ```sh
 python3 新REL/install/5-boot.py --release 新REL --work 原WORK
 ```
 
-**还没进过 macOS 的**，上面两条命令都加上 `--first`。首次启动也会在内核启动约 10 分钟后自动重启，先按首次开机那节确认登录，别处理文件。首次进桌面后回到安卓，再按「三、切换到日常启动」做一遍不带 `--first` 的第 4、5 步。要装开机菜单的，回安卓后从菜单第 1 步开始。
+进了 macOS 后，按[移动网络固件导入](#移动网络固件导入)把基带固件包和导入脚本传进去，运行一次导入命令再重启。装了常驻菜单的，还要按「开机菜单」第 5、6 步重新核对并生成菜单镜像，再按第 7 步试用和写入，别继续用旧菜单镜像。
 
-- 所有步骤都用同一份 0.3.0 发布包里的脚本和目录。`5-boot.py` 和 `owner-guard.py` 会检查脚本是否混用（混用报 `RELEASE_MIXED`）；`dualboot-rebuild.py` 遇到不支持菜单的旧包会先报 `DUALBOOT_UNSUPPORTED`。其他步骤未必能发现混用，不要等报错才换脚本。
-- 0.2.0 的旧启动镜像不核对归属标记，升级后不要再用。
+**还没进过 macOS 的**，第 4、5 步都加上 `--first`，第 3 步不加。首次启动也会在内核启动约 10 分钟后自动重启，先按首次开机那节确认登录，别处理文件。首次进桌面后回到安卓，再按「三、切换到日常启动」做一遍不带 `--first` 的第 4、5 步。要装开机菜单的，回安卓后从菜单第 1 步开始。
+
+- 所有步骤都用同一份 0.3.1 发布包里的脚本和目录。`5-boot.py` 和 `owner-guard.py` 会检查脚本是否混用（混用报 `RELEASE_MIXED`）；`dualboot-rebuild.py` 遇到不支持菜单的旧包会先报 `DUALBOOT_UNSUPPORTED`。其他步骤未必能发现混用，不要等报错才换脚本。
+- 0.2.0 的旧启动镜像不核对归属标记，升级后不要再用。从 0.3.0 升级的，也请改用这次新生成的镜像。
 
 ## 五、开机菜单
 
@@ -433,7 +459,7 @@ python3 REL/install/logs.py --release REL --work WORK
   - `OWNER_DIR`：安卓保护和常驻菜单只支持默认目录 `/data/unixnu`，其他目录继续用 `5-boot.py`（有标记时仍可生成临时包）。
   - `BOOT_MENU`、`BOOT_FORMAT`、`BOOT_UNKNOWN`：核对启动分区（boot）时发现仍有菜单、头部异常或读取不完整。先停止操作、别试刷。只恢复确认装过本工具常驻菜单的槽，它是当前槽时，按[恢复原厂启动分区（boot）](#恢复原厂启动分区boot)恢复后再试；认不出，或者不是当前槽，就停下。
   - `BOOT_CHANGED`：核对启动分区（boot）期间内容有变化。确认卸载或移除保护时，脚本还会再核对一次；若报 `BOOT_CHANGED` 或提示核对后分区有变化，这次不会继续删除磁盘文件，安卓保护可能已经移走，归属标记也可能已清除。留在安卓，保留原工作目录，查清槽位和保护状态前不要从旧菜单启动。
-  - `RELEASE_MIXED` / `DUALBOOT_UNSUPPORTED`：脚本和 `--release` 版本不匹配，统一改用 0.3.0 发布包里的脚本和目录。
+  - `RELEASE_MIXED` / `DUALBOOT_UNSUPPORTED`：脚本和 `--release` 版本不匹配，统一改用 0.3.1 发布包里的脚本和目录。
   - `DEVICE_LAYOUT`：设备布局与菜单不符（菜单只支持 16 GB 内存），继续用 `5-boot.py` 启动。
   - `IMAGE_INVALID`：日常启动镜像还没生成，或已经过期。重跑第 4 步。
   - `CLOCK_MISSING`：日常启动镜像里只缺对时信息。`WORK` 里已有对时记录的，重跑第 4 步；没有记录的，先用 `5-boot.py` 启动一次 macOS，回安卓后再重跑第 4 步。
@@ -473,6 +499,6 @@ python3 REL/install/uninstall.py --release REL --work WORK --yes
 
 普通装机用不到这一节。
 
-- 上游源码、补丁和重编方法：[framework/README.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.0/framework/README.md)
+- 上游源码、补丁和重编方法：[framework/README.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/framework/README.md)
 - 驱动、XNU 补丁和内核编译脚本 `scripts/build-wuji-base.sh`：驱动仓库 [yishisanren/wuji](https://github.com/yishisanren/wuji)
-- 小程序源码和编译说明：[docs/USERLAND.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.0/docs/USERLAND.md)
+- 小程序源码和编译说明：[docs/USERLAND.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/docs/USERLAND.md)

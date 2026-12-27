@@ -1,7 +1,7 @@
 # What the build starts from, all public. fetch-sources.sh reads this file. Everything these repositories need themselves is pinned by them:
 # UniXNU by its submodules, the driver repository by its feeds.toml and unixnu.lock ("unixnu fetch").
 # directory below build/src	address	commit	patches of ours, in this order
-UniXNU-wuji	https://github.com/yishisanren/wuji.git	03df6a864d74c12b2fe35a63af0d8aeae2ec8686	
+UniXNU-wuji	https://github.com/yishisanren/wuji.git	1563b28a2cfd970f1ba40aa3a4cc53280b2a3fea	
 UniXNU	https://github.com/UniXNU/UniXNU.git	46e733132a52b16fb92f12802cfbe244814e6f2b	UniXNU/*.patch
 UniXNU/drivers/DarwinBoot	submodule	59fcf5d493a579d1a8a81b758a06686ff23f3910	DarwinBoot/*.patch
 UniXNU/kits/XnuPrelink	submodule	cece654a0d2eb258acd6ec0d221ff0ccf7a47b64	XnuPrelink/*.patch

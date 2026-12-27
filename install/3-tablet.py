@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """3-tablet.py: rehearse pinfile, pull firmware/dtb/userdata/seed, create & write fixed files, create data disk."""
 from __future__ import annotations
-import json, re, struct, sys, uuid
+import gzip, io, json, re, struct, sys, tarfile, uuid
+from fnmatch import fnmatchcase
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wuji_common as paths
-from wuji_common import (cli, BLOCK, DATA_TIERS, GIB, MIB, DEV, adb, args, atomic_write, discard, fail, build_vud,
+from wuji_common import (cli, BLOCK, DATA_TIERS, GIB, MIB, DEV, adb, args, atomic_write, check_android_root, discard, fail, build_vud,
     release_json, read_firmware, sha256, stream_in, su, record, save, inspect_tablet, command, live_file, check_ranges, names, staging, check_pin, first_boot, reclaim, inode)
 
-from wuji_pack_lib import _derive_audio_amp
+from wuji_pack_lib import _derive_audio_amp, build_sensors_registry
 
 DEFAULT_DTB_SHA = '423f9242873359bb858fbfb754e3305b49ad9d9e8b40924d56ecfa97bfb57f34'
 
@@ -58,9 +59,13 @@ def _rehearse(ns,m):
 
 def _pull_firmware(release: Path, fw_dir: Path):
     warnings, gpu_meta = [], {}
-    firmware = read_firmware(release)
+    firmware, optional_missing = read_firmware(release)
     log, amps = fw_dir / 'warnings.txt', [fw_dir / f'audio/aw882xx-{n}.txt' for n in (34, 37)]
     for p in (log, *amps): discard(p)      # of an earlier run, perhaps with another Android
+    for rel_name in optional_missing:
+        discard(fw_dir / rel_name)         # never package a previous tablet's optional firmware
+        msg = f'WARN firmware missing {rel_name}'
+        print(msg, file=sys.stderr); warnings.append(msg)
     for rel_name, want, data in firmware:
         dst = fw_dir / rel_name
         got = sha256(data)
@@ -80,6 +85,172 @@ def _pull_firmware(release: Path, fw_dir: Path):
             print(warnings[-1], file=sys.stderr)
     if warnings: atomic_write(log, '\n'.join(warnings) + '\n')
     print(f'固件提取完成（告警 {len(warnings)} 项）')
+
+
+class _RegistryMissing(Exception):
+    pass
+
+
+class _RegistryPath(ValueError):
+    pass
+
+
+def _registry_sums(directory: str, name: str, required: bool):
+    cmd = f'cd {directory} && find -L {name} -type f -exec sha256sum {{}} +'
+    for _ in range(2):
+        r = su(cmd, check=False)
+        if not r.returncode and r.stdout.strip(): break
+        check_android_root()      # an absent path and a dropped connection are not the same thing
+    if r.returncode or not r.stdout.strip():
+        if required: raise _RegistryMissing(f'{directory}/{name}')
+        print(f'设备上没有 {directory}/{name}，跳过')
+        return {}
+    sums = {}
+    for line in r.stdout.splitlines():
+        if line.startswith(b'\\') or len(line) < 67 or not re.fullmatch(rb'[0-9a-f]{64}', line[:64]) or line[64:66] not in (b'  ', b' *'):
+            raise ValueError('sha256sum 输出含转义或无法解析的文件名')
+        rel = line[66:].decode('utf-8', 'surrogateescape')
+        if not rel or rel in sums: raise ValueError('sha256sum 输出有空或重复的文件名')
+        sums[rel] = line[:64].decode()
+    return sums
+
+
+def _registry_tar_files(directory: str, name: str, allow_files: bool = False):
+    r = su(f'cd {directory} && tar -chf - {name}', binary=True, check=False)
+    if r.returncode:
+        check_android_root()
+        raise OSError(f'tar exit {r.returncode}')
+    files = {}
+    def checked(rel):
+        parts = rel.split('/')
+        if (len(parts) < 2 and not (allow_files and len(parts) == 1)) or rel.startswith('/') or '\\' in rel or any(p in ('', '.', '..') for p in parts) or not fnmatchcase(parts[0], name):
+            raise _RegistryPath('预期目录之外的路径')
+    with tarfile.open(fileobj=io.BytesIO(r.stdout), mode='r:') as tf:
+        for member in tf:
+            if member.isdir(): continue
+            rel = member.name
+            checked(rel)
+            if rel in files: raise _RegistryPath('重复路径')
+            if member.islnk():
+                checked(member.linkname)
+                if member.linkname not in files: raise _RegistryPath('链接目标不在包内已读普通文件中')
+                files[rel] = files[member.linkname]
+                continue
+            if not member.isfile(): raise _RegistryPath('链接或其他非普通文件')
+            src = tf.extractfile(member)
+            data = src.read() if src else None
+            if data is None or len(data) != member.size: raise ValueError('普通文件读取不完整')
+            files[rel] = data
+    return files
+
+
+def _pull_registry_tree(directory: str, name: str, required: bool, allow_files: bool = False):
+    for attempt in range(2):
+        try:
+            sums = _registry_sums(directory, name, required)
+            if not sums: return {}
+            files = _registry_tar_files(directory, name, allow_files)
+            if files.keys() != sums.keys() or any(sha256(files[rel]) != sums[rel] for rel in files):
+                raise ValueError('设备端与本机 SHA-256 不一致')
+            print(f'{directory}/{name}：{len(files)} 个文件，校验一致')
+            return {f'{directory.strip("/")}/{rel}': data for rel, data in files.items()}
+        except _RegistryPath as e:
+            fail('REGISTRY_PATH', f'{directory}/{name} 含不支持的成员：{e}', '检查安卓来源后重跑 3-tablet.py')
+        except (tarfile.TarError, ValueError, EOFError, OSError) as e:
+            if attempt:
+                check_android_root()
+                fail('REGISTRY_VERIFY', f'{directory}/{name} 两次拉取后校验不一致：{e}', '请重跑 3-tablet.py')
+    raise AssertionError('unreachable')
+
+
+def _registry_soc(name: str, required: bool):
+    for _ in range(2):
+        r = su(f'cat /sys/devices/soc0/{name}', binary=True, check=False)
+        if not r.returncode and r.stdout: return r.stdout
+        check_android_root()
+    if required: raise _RegistryMissing(f'/sys/devices/soc0/{name}')
+    print(f'注意：/sys/devices/soc0/{name} 读不到')
+    return None
+
+
+def _pull_registry(fw_dir: Path):
+    """Pull with su(binary=True), validate each regular tar member, then share the packer with pull-registry.sh."""
+    dst = fw_dir / 'sensors/sensors_registry.bin'
+    discard(dst)                 # never package a previous tablet's calibration after a missing or failed pull
+    files = {}
+    try:
+        for directory, name, required in (('/vendor/etc', 'sensors', True), ('/odm/etc', 'sensor*', False),
+                                          ('/mnt/vendor/persist/sensors', 'registry', True)):
+            pulled = _pull_registry_tree(directory, name, required)
+            if files.keys() & pulled.keys(): fail('REGISTRY_PATH', '传感器来源路径重复', '检查安卓挂载后重跑第 3 步')
+            files.update(pulled)
+        for name in ('soc_id', 'hw_platform', 'platform_subtype', 'platform_subtype_id', 'platform_version', 'revision'):
+            data = _registry_soc(name, name == 'soc_id')
+            if data is not None: files[f'sys/devices/soc0/{name}'] = data
+        pack, _, names = build_sensors_registry(files)
+    except _RegistryMissing as e:
+        print(f'警告: 缺少传感器注册表源 {e}，自动旋转和自动亮度不可用', file=sys.stderr)
+        return
+    except ValueError as e:
+        if str(e).startswith('错误：缺 '):
+            print(f'警告: {e}，自动旋转和自动亮度不可用', file=sys.stderr)
+            return
+        fail('REGISTRY_PACK', f'传感器注册表打包失败：{e}', '检查来源后重跑 3-tablet.py')
+    atomic_write(dst, pack, secret=True)
+    if dst.read_bytes() != pack: fail('REGISTRY_VERIFY', '传感器注册表写入后回读不符', '请重跑 3-tablet.py')
+    print(f'传感器注册表提取完成（{len(names)} 项，{len(pack)} 字节，已回读核对）')
+
+
+def _modem_archive(files: dict[str, bytes]) -> bytes:
+    for rel in files:
+        if not re.fullmatch(r'[A-Za-z0-9_+./@-]+', rel) or any(p in ('', '.', '..') for p in rel.split('/')):
+            fail('MODEM_PATH', f'基带固件路径不安全: {rel!r}', '检查安卓来源后重跑第 3 步')
+    manifest = ''.join(f'{sha256(data)}  modem/{rel}\n' for rel, data in sorted(files.items())).encode()
+    directories = {'modem'}
+    for rel in files:
+        parts = rel.split('/')
+        for i in range(1, len(parts)): directories.add('modem/' + '/'.join(parts[:i]))
+    raw = io.BytesIO()
+    with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w', format=tarfile.PAX_FORMAT) as tf:
+            def add(name, data, mode):
+                info = tarfile.TarInfo(name)
+                info.uid = info.gid = info.mtime = 0
+                info.uname = info.gname = ''
+                info.mode = mode
+                if data is None: info.type = tarfile.DIRTYPE
+                else: info.size = len(data)
+                tf.addfile(info, io.BytesIO(data) if data is not None else None)
+            for name in sorted(directories, key=lambda n: (n.count('/'), n)): add(name, None, 0o700)
+            add('modem/SHA256SUMS', manifest, 0o600)
+            for rel, data in sorted(files.items()): add('modem/' + rel, data, 0o600)
+    return raw.getvalue()
+
+
+def _pull_modem(tablet_dir: Path):
+    dst = tablet_dir / 'modem-firmware.tgz'
+    discard(dst)                 # an incomplete pull must not leave another tablet's package behind
+    files = {}
+    try:
+        for name in ('modem.*', 'modem_dtb.*', 'ipa_fws.*', 'modem_pr', 'modem_oem'):
+            pulled = _pull_registry_tree('/vendor/firmware_mnt/image', name, True, allow_files=name not in ('modem_pr', 'modem_oem'))
+            for key, data in pulled.items():
+                rel = key.removeprefix('vendor/firmware_mnt/image/')
+                if (name not in ('modem_pr', 'modem_oem') and '/' in rel) or rel in files:
+                    fail('MODEM_PATH', f'基带固件路径重复或超出预期: {rel}', '检查安卓来源后重跑第 3 步')
+                files[rel] = data
+    except _RegistryMissing as e:
+        print(f'警告: 缺少基带固件或配置 {e}，移动网络不可用，仍可继续安装', file=sys.stderr)
+        return
+    try: pack = _modem_archive(files)
+    except (OSError, ValueError, tarfile.TarError) as e:
+        fail('MODEM_PACK', f'基带固件打包失败：{e}', '检查来源后重跑第 3 步')
+    atomic_write(dst, pack, secret=True)
+    if dst.read_bytes() != pack: fail('MODEM_VERIFY', '基带固件包写入后回读不符', '请重跑第 3 步')
+    print(f'基带固件提取完成（{len(files)} 个文件，包 {len(pack)} 字节，已回读核对）')
+    print(f'包位置：{dst}（权限仅本人）')
+    print('进 macOS 后，把该包和发布包 install/modem-install.sh 放到同一目录，在该目录运行：')
+    print('sudo /bin/bash modem-install.sh install modem-firmware.tgz')
 
 
 def _pull_dtb(tablet_dir: Path, want_sha: str, slot: str):
@@ -193,6 +364,8 @@ def main():
         m['images'] = {}
         save(work,m)
     _pull_firmware(ns.release,tab/'fw')
+    _pull_registry(tab/'fw')
+    _pull_modem(tab)
     _pull_dtb(tab,rel.get('wuji_dtb_sha256',DEFAULT_DTB_SHA),rom[1])
     m['rom'] = rom
     if not m['ready']: su(f'mkdir -p {paths.DIR} && [ ! -L {paths.DIR} ] && chmod 700 {paths.DIR}')
