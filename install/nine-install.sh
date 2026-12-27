@@ -300,7 +300,7 @@ installed() {
     local cur
     check_app; check_libs "$DATA/engine"
     if [ "${PENDING:-0}" != 1 ]; then
-        [ -s "$SAVE/installed" ] && ! exists "$SAVE/restored" && ! exists "$SAVE/clean" || no "安装记录未完成或已撤出，请核对后运行 rollback"
+        [ -s "$SAVE/installed" ] && ! exists "$SAVE/restored" && ! exists "$SAVE/clean" || no "安装记录未完成或已撤出，请核对后运行 rollback（会撤出九宫格数据）"
     fi
     verify_manifest "$DATA/rime"
     matches "$DATA/engine" "$SAVE/new-engine" && matches "$DATA/rime" "$SAVE/new-rime" && matches "$WORDS" "$SAVE/new-words" || no "安装记录与现有目录不匹配"
@@ -362,7 +362,7 @@ finish_install() {
     if [ -n "$WSTAGE" ] && exists "$WSTAGE"; then
         as "$TRASH" "$WSTAGE" || { echo "NOT 用户词暂存目录移入废纸篓失败，原件保留"; rc=1; }
     fi
-    if [ -n "$STAGE" ] && exists "$STAGE"; then trash_root "$STAGE" "保留暂存目录，先查 status，有未完成的安装记录请运行 rollback" || rc=1; fi
+    if [ -n "$STAGE" ] && exists "$STAGE"; then trash_root "$STAGE" "保留暂存目录，先查 status，有未完成的安装记录请运行 rollback（会撤出九宫格数据）" || rc=1; fi
     exit "$rc"
 }
 
@@ -379,12 +379,12 @@ install_nine() {
         trap 'exit 1' HUP INT TERM
         prepare "$2" "$3"
         if exists "$SAVE"; then
-            ! exists "$SAVE/restored" && [ -f "$SAVE/installed" ] && [ "$(cat "$SAVE/installed")" = "$3" ] || no "上次安装未完成或版本不同，先运行 rollback"
+            ! exists "$SAVE/restored" && [ -f "$SAVE/installed" ] && [ "$(cat "$SAVE/installed")" = "$3" ] || no "上次安装未完成或版本不同，先运行 rollback（会撤出九宫格数据）"
             if [ -f "$SAVE/clean" ]; then
                 inactive && matches "$WORDS" "$SAVE/new-words" || no "旧输入法进程或用户词状态异常"
                 for part in engine rime; do
                     matches "$DATA/$part" "$SAVE/new-$part" 2>/dev/null && continue
-                    matches "$SAVE/withdrawn-$part" "$SAVE/new-$part" && move_new "$SAVE/withdrawn-$part" "$DATA/$part" || no "恢复数据冲突，先运行 rollback"
+                    matches "$SAVE/withdrawn-$part" "$SAVE/new-$part" && move_new "$SAVE/withdrawn-$part" "$DATA/$part" || no "恢复数据冲突，先运行 rollback（会撤出九宫格数据）"
                 done
                 trash_root "$SAVE/clean" "数据已移回，修复废纸篓后重跑 install" || exit 1
             fi

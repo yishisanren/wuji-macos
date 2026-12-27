@@ -6,8 +6,8 @@ import json, re, struct, sys, uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wuji_common as paths
-from wuji_common import (cli, BLOCK, DATA_TIERS, GIB, MIB, DEV, adb, args, atomic_write, fail, build_vud,
-    release_json, sha256, stream_in, su, record, save, inspect_tablet, command, live_file, check_ranges, names, staging, check_pin, first_boot, reclaim, inode)
+from wuji_common import (cli, BLOCK, DATA_TIERS, GIB, MIB, DEV, adb, args, atomic_write, discard, fail, build_vud,
+    release_json, read_firmware, sha256, stream_in, su, record, save, inspect_tablet, command, live_file, check_ranges, names, staging, check_pin, first_boot, reclaim, inode)
 
 from wuji_pack_lib import _derive_audio_amp
 
@@ -57,31 +57,28 @@ def _rehearse(ns,m):
 
 
 def _pull_firmware(release: Path, fw_dir: Path):
-    tsv = release / 'config' / 'firmware.tsv'
-    if not tsv.is_file(): fail('RELEASE_INVALID', f'发布包缺少 {tsv}', '确认 --release 指向完整发布包')
     warnings, gpu_meta = [], {}
-    for ln in tsv.read_text(encoding='utf-8').splitlines():
-        s = ln.strip()
-        if not s or s.startswith('#'): continue
-        tpath, rel_name, want = s.split('\t')
+    firmware = read_firmware(release)
+    log, amps = fw_dir / 'warnings.txt', [fw_dir / f'audio/aw882xx-{n}.txt' for n in (34, 37)]
+    for p in (log, *amps): discard(p)      # of an earlier run, perhaps with another Android
+    for rel_name, want, data in firmware:
         dst = fw_dir / rel_name
-        r = su(f'cat {tpath}', binary=True, check=False)
-        if r.returncode != 0 or not r.stdout: fail('FW_MISSING', f'平板缺少固件: {tpath}', '确认当前为 TB324ZC 兼容 ROM')
-        got = sha256(r.stdout)
+        got = sha256(data)
         if got != want:
-            if rel_name.startswith('wuji-gpu/'):
-                fail('FW_GPU_MISMATCH', f'图形固件哈希不符: {rel_name} (got {got[:16]}, want {want[:16]})', '图形固件与内核不匹配，禁止继续')
             msg = f'WARN firmware mismatch {rel_name}: got={got} want={want}'
             print(msg, file=sys.stderr); warnings.append(msg)
-        atomic_write(dst, r.stdout)
+        atomic_write(dst, data)
         if rel_name.startswith('wuji-gpu/'):
             gpu_meta[Path(rel_name).name] = {'bytes': dst.stat().st_size, 'sha256': sha256(dst)}
     atomic_write(fw_dir / 'wuji-gpu/manifest.json', json.dumps({'files': gpu_meta}, indent=2) + '\n')
-    if warnings: atomic_write(fw_dir / 'warnings.txt', '\n'.join(warnings) + '\n')
     acf = fw_dir / 'audio/aw882xx_acf.bin'
     if acf.is_file():
         try: _derive_audio_amp(acf)
-        except Exception as e: print(f'WARN 音频功放脚本派生失败（不阻断）: {e}', file=sys.stderr)
+        except Exception as e:
+            for p in amps: discard(p)      # never half a pair
+            warnings.append(f'WARN 音频功放脚本派生失败（不阻断）: {e}')
+            print(warnings[-1], file=sys.stderr)
+    if warnings: atomic_write(log, '\n'.join(warnings) + '\n')
     print(f'固件提取完成（告警 {len(warnings)} 项）')
 
 
@@ -201,7 +198,7 @@ def main():
     if not m['ready']: su(f'mkdir -p {paths.DIR} && [ ! -L {paths.DIR} ] && chmod 700 {paths.DIR}')
     allocate(ns,m,sizes,fb['layout'])
     if m['ready']:
-        print('磁盘已完成，未写盘。重打镜像', command(ns,'4-pack.py'), '首次启动前请加 --first')
+        print('磁盘已完成，未写盘。重打镜像', command(ns,'4-pack.py'), '还没进过 macOS 的加上 --first，进过的不要加')
         return
     atomic_write(tab/'seed',seed+'\n',secret=True)
     atomic_write(tab/'userdata.json',json.dumps(ud))

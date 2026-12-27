@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""1-check.py: read-only host & tablet preflight (tools, model, root, unlock note, RAM rules, disk space)."""
+"""1-check.py: read-only host & tablet preflight (tools, model, root, unlock note, RAM rules, firmware, disk space)."""
 from __future__ import annotations
 import re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wuji_common import (cli, DATA_TIERS, GIB, adb, args, fail, release_json, su, tool, inspect_tablet,
+from wuji_common import (cli, DATA_TIERS, GIB, adb, args, fail, read_firmware, release_json, sha256, su, tool, inspect_tablet,
     record, command, staging, system_sizes, tablet_free, choose_data_gib,
     ANDROID_RESERVE, REHEARSAL)
 
@@ -51,6 +51,10 @@ def main():
     print('真实解锁状态将在第 5 步用 fastboot getvar unlocked 确认')
     m = record(ns.work, optional=True)
     _, _, _, data_gib = inspect_tablet(ns, rel, m)
+    firmware = read_firmware(ns.release)
+    other = [name for name, want, data in firmware if sha256(data) != want]      # never a graphics file, those stop above
+    print(f'已读到 {len(firmware)} 个固件，其中 {len(other)} 个非图形固件与清单不同，第 3 步会使用平板原文件：\n  ' + '\n  '.join(other) if other
+          else f'固件 OK: {len(firmware)} 个都在')
     free = tablet_free()
     root = ns.work / 'ipsw/macos-root.img'
     system = sum(system_sizes(root)) if root.is_file() and root.stat().st_size else 18 * GIB

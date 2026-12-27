@@ -105,6 +105,14 @@ def release_json(release: Path | str | None = None) -> dict:
         fail('RELEASE_INVALID', f'读取 {p} 失败', '请确认 --release 指向完整的发布包目录')
 
 
+def same_release(ns, script, *modules, next=None):
+    """The running script and the modules beside it are those of --release. Two versions would each miss what the other one left on the tablet."""
+    for f in (Path(script).resolve().parent/n for n in (Path(script).name,*modules)):
+        own = ns.release/'install'/f.name
+        if not own.is_file() or f.read_bytes() != own.read_bytes():
+            fail('RELEASE_MIXED','这个脚本和 --release 不是同一个版本',next or f'把 --release 改成这个脚本所在的发布包 "{f.parent.parent}"，或改用 --release 那个发布包自己的脚本')
+
+
 def sha256(path: Path | str | bytes | bytearray | memoryview) -> str:
     if isinstance(path, (bytes, bytearray, memoryview)):
         return hashlib.sha256(path).hexdigest()
@@ -152,7 +160,7 @@ def adb(*cmd_args, input=None, binary: bool = False, serial: str | None = None, 
     argv = [tool('adb'), *_ser(str(cmd_args[0]), serial), *(str(a) for a in cmd_args)]
     data = input.encode('utf-8') if isinstance(input, str) else input
     try: r = subprocess.run(argv, input=data, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired: fail('ADB_TIMEOUT', f'adb {cmd_args[0]} 超时 ({timeout}s)', '检查平板左侧 USB 口连接后重试')
+    except subprocess.TimeoutExpired: fail('ADB_TIMEOUT', f'adb {cmd_args[0]} 超时 ({timeout}s)', '检查平板长边中间的 USB 口连接后重试')
     if not check: return r
     if r.returncode != 0:
         fail('ADB_FAIL', f'adb {cmd_args[0]} 失败 (exit {r.returncode})', '确认平板已开安卓并授权 USB 调试后重试')
@@ -229,13 +237,13 @@ def select_device(serial: str | None = None) -> str:
             if ln.strip() and not ln.lstrip().startswith(('*', 'List of devices')) and len(p := ln.split()) >= 2}
     if s:
         st = devs.get(s)
-        if st is None: fail('NO_DEVICE', '未找到指定的 adb 设备', '插紧平板长边左侧 USB 口并确认已开启 USB 调试')
+        if st is None: fail('NO_DEVICE', '未找到指定的 adb 设备', '插紧平板长边中间的 USB 口并确认已开启 USB 调试')
         if st != 'device': fail('ADB_UNAUTH', '设备状态异常', '在平板屏幕允许 USB 调试授权，或重启回安卓桌面')
         _CTX['serial'] = s; return s
     ready = [k for k, v in devs.items() if v == 'device']
     if not ready:
         if any(v == 'unauthorized' for v in devs.values()): fail('ADB_UNAUTH', '平板未授权 USB 调试', '在平板屏幕点击「允许 USB 调试」后重试')
-        fail('NO_DEVICE', '未检测到已进入安卓的平板', '连接平板长边左侧 USB 口并开启 USB 调试（Windows 需装 ADB 驱动）')
+        fail('NO_DEVICE', '未检测到已进入安卓的平板', '连接平板长边中间的 USB 口并开启 USB 调试（Windows 需装 ADB 驱动）')
     if len(ready) > 1: fail('MULTI_DEVICE', f'检测到 {len(ready)} 台 adb 设备', '请用 --serial 指定目标平板，或拔掉其他设备')
     _CTX['serial'] = ready[0]; return ready[0]
 
@@ -463,7 +471,7 @@ def inspect_tablet(ns, rel, m):
     if not re.search(r'\b(TB324ZC|wuji|iPA2693)\b',models,re.I) or (soc and 'SM8850' not in soc.upper()):
         fail('DEVICE_MODEL','机型或芯片不符','仅支持 TB324ZC / wuji / iPA2693')
     if prop('ro.boot.flash.locked')=='1' or prop('ro.boot.verifiedbootstate')=='green':
-        print('警告：安卓报告未解锁',file=sys.stderr)
+        print('警告：安卓报告未解锁。以 Fastboot 的 unlocked 为准，是 yes 就继续',file=sys.stderr)
     rom = [prop('ro.build.fingerprint'),prop('ro.boot.slot_suffix')]
     if not rom[0] or rom[1] not in ('_a','_b'): fail('ROM_UNKNOWN','安卓版本或槽位未知','停止操作')
     rules = ns.release/'scripts/wuji-memory-rules.py'
@@ -485,6 +493,39 @@ def inspect_tablet(ns, rel, m):
     if m:
         print(f"沿用已有的 {tier} GiB 数据盘，不能直接改大小。")
     return seed, ud, rom, tier
+
+
+FIRMWARE_DIRS = '/odm/firmware', '/vendor/firmware'      # Android systems for this tablet differ in which of the two holds a file
+
+
+def read_firmware(release):
+    """(name, expected digest, data) of each file in config/firmware.tsv. What its listed path does not give may be in FIRMWARE_DIRS, where only the expected content counts."""
+    tsv = release / 'config/firmware.tsv'
+    if not tsv.is_file(): fail('RELEASE_INVALID', f'发布包缺少 {tsv}', '确认 --release 指向完整发布包')
+    def read(at):
+        r = su(f'cat {at}', binary=True, check=False)
+        return b'' if r.returncode else r.stdout
+    found, missing = [], []
+    for line in tsv.read_text(encoding='utf-8').splitlines():
+        if not line.strip() or line.startswith('#'): continue
+        path, name, want = line.strip().split('\t')
+        wrong = []
+        for at in dict.fromkeys((path, *(f'{d}/{path.rpartition("/")[2]}' for d in FIRMWARE_DIRS))):
+            if not (data := read(at)):
+                check_android_root()      # a connection lost for a moment looks the same as a missing file
+                if not (data := read(at)): continue
+            got = sha256(data)
+            if got != want and name.startswith('wuji-gpu/'):
+                fail('FW_GPU_MISMATCH', f'图形固件哈希不符: {at} (got {got[:16]}, want {want[:16]})', '图形固件与内核不匹配，禁止继续')
+            if got == want or at == path:
+                found.append((name, want, data))
+                break
+            wrong.append(at)
+        else: missing.append(path + ''.join(f'\n    {at} 有同名文件，内容不符，没有使用' for at in wrong))
+    if missing:
+        fail('FW_MISSING', f'有 {len(missing)} 个固件没有读到:\n  ' + '\n  '.join(missing), '检查连接和 root 权限，确认平板是 TB324ZC、安卓系统完整，再重试一次。仍然缺就停下，不要从别处拷固件，带上这份清单和安卓版本提 issue')
+    return found
+
 
 def check_live(release, m):
     identity(m)
@@ -565,6 +606,10 @@ def check_uefi_fd(fd_bytes: bytes) -> None:
     marks = UEFI_RAM_MARK.findall(fd_bytes)
     if marks != [(b'2',b'0')]: raise ValueError(f'UEFI WUJI-RAM marker invalid: {marks}')
 
+def check_loaders(pairs):
+    for pair in pairs:
+        if pair.keys() != {'abl', 'efisp'} or not all(re.fullmatch('[0-9a-f]{64}', v) for v in pair.values()): raise ValueError('引导程序摘要格式不符')
+
 def check_args_rules(words: list[str], *, first: bool = False) -> str:
     seen: dict[str, str | None] = {}
     for w in words:
@@ -578,6 +623,7 @@ def check_args_rules(words: list[str], *, first: bool = False) -> str:
     ar = seen.get('wuji-autoreset') or ''
     if not re.fullmatch(r'[1-9][0-9]{0,9}', ar) or int(ar) > 2147483617: raise ValueError(f'wuji-autoreset must be 1..2147483617, got {ar!r}')
     if seen.get('wuji-sleep') in ('1', '2') and (seen.get('wuji-outside') == 'adopt' or seen.get('awdl') == '1'): raise ValueError('wuji-sleep conflicts with awdl/adopt')
+    if seen.get('wuji-usb-cold', '1') not in ('0', '1'): raise ValueError('wuji-usb-cold=2|3 is for test images only')
     if seen.get('wuji-dp-low') == '1' and seen.get('wuji-dp') not in ('2', '3'): raise ValueError('wuji-dp-low=1 requires wuji-dp=2|3')
     if first and seen.get('vc-text') != '1': raise ValueError('--first requires vc-text=1')
     line = ' '.join(words)

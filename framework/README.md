@@ -48,12 +48,38 @@ sha256sum ../uefi-wuji/Build/wujiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
 
 保留板级配置中的 `WUJI_RAM16 = "1"`。时间戳取自 `088f43e`，与下载补丁的时间无关。FD 的 SHA-256 为 `b87d84674228d54c636128f9bfa6c83fe3acbc870177624a0ee394c87f4f1755`。
 
+## 编译开机菜单
+
+`uefi/SILICIUM_UEFI.fd` 用于电脑临时启动，`uefi/menu.fd` 用于开机菜单。两份固件的大小相同，用途不同。保留上一步的 b0 成品，在同一套源码上各应用一次下面的补丁。先回到本仓库的根目录，接着运行。
+
+```sh
+menu="$PWD/framework/auto-menu"
+git -C "$src/UniXNU" apply "$menu/UniXNU-auto-menu.patch"
+git -C "$src/UniXNU/drivers/DarwinBoot" apply "$menu/DarwinBoot-auto-menu.patch"
+git -C "$src/uefi-wuji" apply "$menu/uefi-wuji-auto-menu.patch"
+(
+  cd "$src/UniXNU" || exit 1
+  ./unixnu build firmware -D "$board" --os macos-27.3-26C5035r --uefi ../uefi-wuji -j 4
+)
+sha256sum "$src/uefi-wuji/Build/wujiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+clang --target=aarch64-none-elf -x assembler-with-cpp -DAUTO_MENU=1 -DAUTO_DAILY=1 -c "$menu/shim.S" -o auto-daily.o
+llvm-objcopy -O binary auto-daily.o auto-daily.bin
+sha256sum auto-daily.bin
+```
+
+| 文件 | SHA-256 |
+|---|---|
+| `uefi/menu.fd` | `bc9f5fd0e851db003783c8c9f24bf968ef0373d688d36bb7d7508ea9601714f0` |
+| `kernel/auto-daily.bin` | `37e3f756a66dbfa685f2d9e22e93522da16db4edd1eae5910e8e015ef23a9646` |
+
+这两个文件都不能直接刷进平板。安卓内核和分区校验信息要从你自己的原厂 boot 提取。
+
 ## 发布包里各成品的可复现范围
 
 发布包里的成品按可复现程度分为三类（完整清单和校验值见发布包内 `MANIFEST.json`）：
 
 | 类别 | 包含哪些文件 | 说明 |
 |---|---|---|
-| **能逐字节重编** | `uefi/SILICIUM_UEFI.fd`（b0）、`kernel/bootshim.bin`、`kernel/hardware.dtb`、`tools/pinfile`、`tools/wuji-unpin`，以及脚本、配置与许可文本 | 已按公开源码与文档步骤重编并核对逐字节一致。`kernel/root-policies.bin` 的组装逻辑已逐字节复核，但它依赖的 6 份签名策略输入来自苹果系统镜像、不随仓库公开，自编时须按本文从官方系统镜像生成 |
-| **只有构建回执** | `kernel/kernel-base.macho`（`bff3a596aa`，公开源码中仅 `WujiGpu.c` 第 4196 行注释改一词，编译结果不受影响）、`kernel/Wuji{Wifi,Video,Bluetooth}.a` 及随包 `sources/wuji-gpl-source.tar.xz`、`WujiTouch`（`ee0d3c5`，与 `userland/WujiTouch`、`userland/OPDInputMethod` 产品源码一致，仅主机测试 `hid_send_test.swift` 改测试变量名）、`apfs_boot_util`、`bluetoothd.diff`、四份 `skeleton/*.dbr`、`NativeAdrenoMetal.bundle`、`unixnu-wpa_supplicant`、`opd-colorspace`、`opd-unlockd`、`OPDUnlockPlugin`、`ShengAudio`、`wuji-alsd`、`wuji-cell-mark`、`wuji-curtain`、`wuji-rotated`、`BlueTool`、`QcaBTType0.dylib` | 有对应公开源码与构建记录，尚未在独立环境做同字节重编验证；GPL 源码归档内的 `SHA256SUMS` 与三个 `.a` 摘要一致。九宫格引擎与词库由独立数据包按清单单独装载，不在 `gpuaddon.bin` 内 |
+| **能逐字节重编** | `uefi/SILICIUM_UEFI.fd`（b0）、`uefi/menu.fd`、`kernel/auto-daily.bin`、`kernel/bootshim.bin`、`kernel/hardware.dtb`、`tools/pinfile`、`tools/wuji-unpin`，以及脚本、配置与许可文本 | 已按公开源码与文档步骤重编并核对逐字节一致。`kernel/root-policies.bin` 的组装逻辑已逐字节复核，但它依赖的 6 份签名策略输入来自苹果系统镜像、不随仓库公开，自编时须按本文从官方系统镜像生成 |
+| **只有构建回执** | `kernel/kernel-base.macho`（`03df6a864d`，公开源码中仅 `WujiGpu.c` 第 4196 行注释改一词，编译结果不受影响）、`kernel/Wuji{Wifi,Video,Bluetooth}.a` 及随包 `sources/wuji-gpl-source.tar.xz`、`WujiTouch`（`ee0d3c5`，与 `userland/WujiTouch`、`userland/OPDInputMethod` 产品源码一致，仅主机测试 `hid_send_test.swift` 改测试变量名）、`apfs_boot_util`、`bluetoothd.diff`、四份 `skeleton/*.dbr`、`NativeAdrenoMetal.bundle`、`unixnu-wpa_supplicant`、`opd-colorspace`、`opd-unlockd`、`OPDUnlockPlugin`、`ShengAudio`、`wuji-alsd`、`wuji-cell-mark`、`wuji-curtain`、`wuji-rotated`、`BlueTool`、`QcaBTType0.dylib` | 有对应公开源码与构建记录，尚未在独立环境做同字节重编验证；GPL 源码归档内的 `SHA256SUMS` 与三个 `.a` 摘要一致。九宫格引擎与词库由独立数据包按清单单独装载，不在 `gpuaddon.bin` 内 |
 | **只存制品（8 件）** | `Rotate Screen.app` 的 `rotate.icns`（仅有 SVG），以及 `ShaderCache`、`ShaderCacheRegister`、`ShaderCacheWorker`、`camcheck`、`WujiCamera`、`unixnu-absentd`、`unixnu-session-restorer` | 有候选源码或图标素材，但缺少原始构建回执与对应 macOS SDK / 签名环境，未做重编复核 |

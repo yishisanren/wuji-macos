@@ -8,7 +8,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(_HERE))
 from wuji_common import (cli, DATA_TIERS, MIB, args, atomic_write, build_vud, check_args_rules, check_uefi_fd,
-    command, fail, patch_dtb, record, release_json, run_py, save, sha256, verify_boot_image)
+    command, discard, fail, patch_dtb, record, release_json, run_py, save, sha256, verify_boot_image)
 from wuji_pack_lib import boot_v0, fat32, generate_adt, unwrap_trustcache
 
 def _macho_cdhashes(raw: bytes) -> list[bytes]:
@@ -145,6 +145,7 @@ def main():
     if prelinked.is_file() and ((want_pre and sha256(prelinked) == want_pre) or (not want_pre and sig_f.is_file() and sig_f.read_text().strip() == pre_sig)):
         print('跳过内核预链接（out/prelinked.macho 已就绪）')
     else:
+        for old in out_dir.glob('prelinked.*'): discard(old)      # of another release, or of a run cut short: wuji-prelink.py never overwrites
         env = dict(os.environ)
         for cand in (ns.release / 'kits/XnuPrelink', ns.release / 'scripts/XnuPrelink'):
             if cand.is_dir(): env['XNU_PRELINK'] = str(cand); break
@@ -225,6 +226,7 @@ def main():
     except (ValueError, FileNotFoundError, KeyError, OSError) as e:
         fail('SELF_CHECK_FAIL', f'打包后自检未通过: {e}', '未写入目标镜像，检查后重跑')
     atomic_write(dst, img_b, secret=True)
+    if not ns.first: m['images'] = {n: v for n, v in m['images'].items() if not n.startswith('dualboot/')}      # menus made from the boot.img that is gone now
     m['images'][dst.name] = sha256(img_b)
     save(ns.work,m)
     print(f'4-pack 完成: {dst.name} ({len(img_b) / MIB:.1f} MiB, 块表 {info["segments"]} 段/{info["blocks"]} 块, 参数 {info["args_bytes"]} B, 载荷 {info["ramdisk_bytes"] / MIB:.0f} MiB)')

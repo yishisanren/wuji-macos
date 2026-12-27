@@ -1,0 +1,861 @@
+diff --git a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+index 954100921f4c681ce6455137bc23e9bdf6f049da..f87c8482d3fabe3f05b429e47171845b798058ed 100644
+--- a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
++++ b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+@@ -12,9 +12,11 @@
+ #include <Library/HobLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Protocol/BlockIo.h>
+ #include <Protocol/DevicePath.h>
+ #include <Protocol/Decompress.h>
++#include "WujiBootMenu.h"
+ 
+ // Mu-Silicium SEC stores the incoming x0 value in this HOB as a UINT64.
+ STATIC CONST EFI_GUID mEntryArgHobGuid = {
+@@ -208,6 +210,92 @@ STATIC EFI_BLOCK_IO_PROTOCOL  mBlockIo = {
+   RamBlockFlush
+ };
+ 
++#define WUJI_EMBED_DESC_ADDR    0xC7880100ULL
++#define WUJI_EMBED_RANGE_START  0xC7880000ULL
++#define WUJI_EMBED_RANGE_END    0xD6A07000ULL
++#define WUJI_LZMA_HEADER_SIZE   13U
++
++typedef struct { UINT32 Chosen; UINT64 CompAddr, CompSize, RawSize; UINT32 CompCrc32, RawCrc32; } WUJI_EMBEDDED_DESC;
++typedef struct { UINT64 Base, Size; } WUJI_EMBEDDED_DISK;
++
++STATIC CONST EFI_GUID mEmbeddedDiskProtocolGuid = {
++  0x7A4B9F12, 0x6C3E, 0x4D8A, { 0x91, 0x5E, 0x2B, 0x7C, 0x8F, 0x04, 0xD3, 0x19 }
++};
++STATIC WUJI_EMBEDDED_DISK  mEmbeddedDisk;
++
++RETURN_STATUS EFIAPI LzmaUefiDecompressGetInfo (IN CONST VOID *Source, IN UINT32 SourceSize, OUT UINT32 *DestinationSize, OUT UINT32 *ScratchSize);
++RETURN_STATUS EFIAPI LzmaUefiDecompress (IN CONST VOID *Source, IN UINTN SourceSize, IN OUT VOID *Destination, IN OUT VOID *Scratch);
++
++STATIC EFI_STATUS PublishBlockIo (IN UINT8 *Base, IN UINT64 Size, IN BOOLEAN Embedded)
++{
++  EFI_HANDLE  Handle = NULL;
++  mRamBase = Base;
++  mLogicalBytes = Size;
++  mMedia = (EFI_BLOCK_IO_MEDIA){ .MediaId = 1, .MediaPresent = TRUE, .ReadOnly = TRUE, .BlockSize = RAM_BLOCK_SIZE, .IoAlign = 1, .LastBlock = Size / RAM_BLOCK_SIZE - 1 };
++  if (!Embedded) {
++    return gBS->InstallMultipleProtocolInterfaces (&Handle, &gEfiDevicePathProtocolGuid, &mDevicePath, &gEfiBlockIoProtocolGuid, &mBlockIo, NULL);
++  }
++  mEmbeddedDisk = (WUJI_EMBEDDED_DISK){ (UINT64)(UINTN)Base, Size };
++  return gBS->InstallMultipleProtocolInterfaces (&Handle, &gEfiDevicePathProtocolGuid, &mDevicePath, &gEfiBlockIoProtocolGuid, &mBlockIo,
++                                                 (EFI_GUID *)&mEmbeddedDiskProtocolGuid, &mEmbeddedDisk, NULL);
++}
++
++STATIC BOOLEAN WujiMatchEmbeddedDesc (IN CONST UINT8 *Raw, IN UINT64 FdtArg, OUT WUJI_EMBEDDED_DESC *Out)
++{
++  UINT8   Copy[60];
++  UINT32  Chosen;
++  UINT64  CompAddr, CompSize;
++  if ((Raw == NULL) || (FdtArg == 0) || (CompareMem (Raw, "WUJIFAT1", 8) != 0) ||
++      (ReadUnaligned32 ((CONST UINT32 *)(Raw + 0x08)) != 1U) ||
++      (ReadUnaligned64 ((CONST UINT64 *)(Raw + 0x30)) != FdtArg) ||
++      (ReadUnaligned32 ((CONST UINT32 *)(Raw + 0x38)) != 0U)) { return FALSE; }
++  Chosen = ReadUnaligned32 ((CONST UINT32 *)(Raw + 0x0C));
++  if ((Chosen != WUJI_EMBED_CHOSEN) && (Chosen != WUJI_MENU_CHOSEN) && (Chosen != WUJI_PROBE_CHOSEN)) { return FALSE; }
++  CopyMem (Copy, Raw, sizeof (Copy));
++  ZeroMem (Copy + 0x0C, 4);
++  ZeroMem (Copy + 0x30, 8);
++  if (CalculateCrc32 (Copy, sizeof (Copy)) != ReadUnaligned32 ((CONST UINT32 *)(Raw + 0x3C))) { return FALSE; }
++  CompAddr = ReadUnaligned64 ((CONST UINT64 *)(Raw + 0x10));
++  CompSize = ReadUnaligned64 ((CONST UINT64 *)(Raw + 0x18));
++  if ((CompSize == 0) || (CompAddr < WUJI_EMBED_RANGE_START) ||
++      (CompAddr >= WUJI_EMBED_RANGE_END) || (CompSize > WUJI_EMBED_RANGE_END - CompAddr)) { return FALSE; }
++  *Out = (WUJI_EMBEDDED_DESC){
++    Chosen, CompAddr, CompSize, ReadUnaligned64 ((CONST UINT64 *)(Raw + 0x20)),
++    ReadUnaligned32 ((CONST UINT32 *)(Raw + 0x28)), ReadUnaligned32 ((CONST UINT32 *)(Raw + 0x2C))
++  };
++  return TRUE;
++}
++
++STATIC CONST CHAR8 *PublishEmbedded (IN CONST WUJI_EMBEDDED_DESC *Desc)
++{
++  EFI_PHYSICAL_ADDRESS  Dest = 0xFFFFFFFFULL;
++  UINT32                DestSize, ScratchSize;
++  VOID                  *Scratch;
++  CONST UINT8           *Src;
++  CONST CHAR8           *Err = NULL;
++  if ((Desc->CompSize < WUJI_LZMA_HEADER_SIZE) || (Desc->CompSize > MAX_UINT32) ||
++      (Desc->RawSize == 0) || (Desc->RawSize > MAX_UINT32) || ((Desc->RawSize % RAM_BLOCK_SIZE) != 0)) { return "embedded size invalid"; }
++  Src = (CONST UINT8 *)(UINTN)Desc->CompAddr;
++  if (CalculateCrc32 ((VOID *)Src, (UINTN)Desc->CompSize) != Desc->CompCrc32) { return "compressed CRC32 mismatch"; }
++  if ((Src[0] >= 225) || ((Src[0] % 9) + ((Src[0] / 9) % 5) > 5) ||
++      RETURN_ERROR (LzmaUefiDecompressGetInfo (Src, (UINT32)Desc->CompSize, &DestSize, &ScratchSize)) ||
++      (DestSize != (UINT32)Desc->RawSize)) { return "LZMA header invalid or length mismatch"; }
++  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (DestSize), &Dest))) { return "cannot allocate <4GiB BsData buffer"; }
++  if (Dest > 0x100000000ULL - DestSize) { Err = "allocated buffer exceeds 4GiB"; goto Fail; }
++  Scratch = (ScratchSize != 0) ? AllocatePool (ScratchSize) : NULL;
++  if ((ScratchSize != 0) && (Scratch == NULL)) { Err = "cannot allocate LZMA scratch"; goto Fail; }
++  if (RETURN_ERROR (LzmaUefiDecompress (Src, (UINTN)Desc->CompSize, (VOID *)(UINTN)Dest, Scratch))) { Err = "LZMA decompress failed"; }
++  if (Scratch != NULL) { FreePool (Scratch); }
++  if (Err != NULL) { goto Fail; }
++  if (CalculateCrc32 ((VOID *)(UINTN)Dest, DestSize) != Desc->RawCrc32) { Err = "decompressed CRC32 mismatch"; goto Fail; }
++  if (EFI_ERROR (PublishBlockIo ((UINT8 *)(UINTN)Dest, DestSize, TRUE))) { Err = "failed to install BlockIo"; goto Fail; }
++  DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: embedded disk 0x%lx size 0x%x\n", Dest, DestSize));
++  return NULL;
++Fail:
++  gBS->FreePages (Dest, EFI_SIZE_TO_PAGES (DestSize));
++  return Err;
++}
++
+ STATIC
+ VOID
+ PublishInitrd (
+@@ -222,7 +310,6 @@ PublishInitrd (
+   INT32       EndLength;
+   UINT64      Start;
+   UINT64      End;
+-  EFI_HANDLE  Handle;
+ 
+   Chosen = FdtPathOffset (Fdt, "/chosen");
+   if (Chosen < 0) {
+@@ -291,26 +378,7 @@ PublishInitrd (
+     mLogicalBytes = Rounded;
+   }
+ 
+-  mRamBase                = (UINT8 *)(UINTN)Start;
+-  mMedia.MediaId          = 1;
+-  mMedia.RemovableMedia   = FALSE;
+-  mMedia.MediaPresent     = TRUE;
+-  mMedia.LogicalPartition = FALSE;
+-  mMedia.ReadOnly         = TRUE;
+-  mMedia.WriteCaching     = FALSE;
+-  mMedia.BlockSize        = RAM_BLOCK_SIZE;
+-  mMedia.IoAlign          = 1;
+-  mMedia.LastBlock        = mLogicalBytes / RAM_BLOCK_SIZE - 1;
+-
+-  Handle = NULL;
+-  Status = gBS->InstallMultipleProtocolInterfaces (
+-                  &Handle,
+-                  &gEfiDevicePathProtocolGuid,
+-                  &mDevicePath,
+-                  &gEfiBlockIoProtocolGuid,
+-                  &mBlockIo,
+-                  NULL
+-                  );
++  Status = PublishBlockIo ((UINT8 *)(UINTN)Start, mLogicalBytes, FALSE);
+   DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: initrd block device 0x%lx size 0x%lx %r\n", Start, End - Start, Status));
+ }
+ 
+@@ -321,8 +389,10 @@ UniXNURamDiskDxeEntry (
+   IN EFI_SYSTEM_TABLE  *SystemTable
+   )
+ {
+-  EFI_HOB_GUID_TYPE  *Hob;
+-  UINT64             Dtb;
++  EFI_HOB_GUID_TYPE   *Hob;
++  UINT64              Dtb;
++  WUJI_EMBEDDED_DESC  Desc;
++  CONST CHAR8         *Stop;
+ 
+   Hob = GetFirstGuidHob (&mEntryArgHobGuid);
+   if (Hob == NULL) {
+@@ -342,6 +412,25 @@ UniXNURamDiskDxeEntry (
+ 
+   DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: device tree at 0x%lx, %u bytes\n", Dtb, (UINT32)FdtTotalSize ((VOID *)(UINTN)Dtb)));
+ 
++  if (WujiMatchEmbeddedDesc ((CONST UINT8 *)(UINTN)WUJI_EMBED_DESC_ADDR, Dtb, &Desc)) {
++    if (Desc.Chosen == WUJI_PROBE_CHOSEN) {
++      WujiRunGpioProbe ((CONST VOID *)(UINTN)Dtb, NULL);
++      return EFI_SUCCESS;
++    }
++    if ((Desc.Chosen == WUJI_MENU_CHOSEN) && !WujiRunBootMenu ((CONST VOID *)(UINTN)Dtb, NULL)) {
++      return EFI_SUCCESS;
++    }
++    Stop = PublishEmbedded (&Desc);
++    if (Stop != NULL) {
++      DEBUG ((DEBUG_ERROR, "\f\n\n\nUNIXNURAMDISK STOP: %a. Cold reset after 30 s.\n", Stop));
++      gBS->Stall (30U * 1000000U);
++      gRT->ResetSystem (EfiResetCold, EFI_COMPROMISED_DATA, 0, NULL);
++      CpuDeadLoop ();
++      return EFI_COMPROMISED_DATA;
++    }
++    return EFI_SUCCESS;
++  }
++
+   PublishInitrd ((VOID *)(UINTN)Dtb);
+   return EFI_SUCCESS;
+ }
+diff --git a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+index 1cf1f5c7fc4429af5009a00aea49a2415b6db2b7..93af712df82f6ef6f6ceb57a4bfe62dd9d30e31e 100644
+--- a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++++ b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+@@ -8,6 +8,7 @@
+ 
+ [Sources]
+   UniXNURamDiskDxe.c
++  WujiBootMenu.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+@@ -19,13 +20,17 @@
+   FdtLib
+   HobLib
+   MemoryAllocationLib
++  PrintLib
++  TimerLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
++  UefiRuntimeServicesTableLib
+ 
+ [Protocols]
+   gEfiBlockIoProtocolGuid                       ## PRODUCES
+   gEfiDevicePathProtocolGuid                    ## PRODUCES
+   gEfiDecompressProtocolGuid                    ## CONSUMES
++  gEfiGraphicsOutputProtocolGuid                ## CONSUMES
+ 
+ [Depex]
+   TRUE
+diff --git a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/WujiBootMenu.h b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/WujiBootMenu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fdf281b4587cb605c02254009d62bdc99095e4c
+--- /dev/null
++++ b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/WujiBootMenu.h
+@@ -0,0 +1,641 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Dual-boot UEFI boot menu & GPIO probe for wuji (SM8850).
++// Read-only hardware access: TLMM GPIO 101 + SM8850 SPMI v8 PON observer.
++// Never writes 0x48, never touches efisp or any block storage.
++#ifndef WUJI_BOOT_MENU_H
++#define WUJI_BOOT_MENU_H
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/FdtLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/PrintLib.h>
++#include <Library/TimerLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/GraphicsOutput.h>
++
++#define WUJI_EMBED_CHOSEN     0x4F53584DU  // "MXSO" (direct macOS)
++#define WUJI_MENU_CHOSEN      0x554E454DU  // "MENU" (boot menu)
++#define WUJI_PROBE_CHOSEN     0x4F495047U  // "GPIO" (GPIO probe)
++#define WUJI_PROBE_DATA_ADDR  0xC78800E0ULL
++#define WUJI_PROBE_MAGIC      0x50494F47U  // "GIOP"
++
++#define WUJI_SPMI_CORE_PA     0x0C400000ULL
++#define WUJI_SPMI_MAP_PA      0x0C403000ULL
++#define WUJI_SPMI_OWNER_PA    0x0C42A000ULL
++#define WUJI_SPMI_OBS_PA      0x0C4C0000ULL
++#define WUJI_TLMM_G101_PA     0x0F165000ULL
++
++#define WUJI_SPMI_V8_MIN      0x80000000U
++#define WUJI_SPMI_MAX_APIDS   8192U
++#define WUJI_SPMI_PON_PPID    0x013U
++#define WUJI_SPMI_OBS_STRIDE  0x20U
++#define WUJI_SPMI_SETTLE_US   5U
++#define WUJI_SPMI_POLL_STEPS  200U
++#define WUJI_RAM_LO           0xC4800000ULL
++#define WUJI_RAM_HI           0xD7800000ULL
++#define WUJI_PON_RT_STS       0x10U
++#define WUJI_PON_PWR_BIT      0x80U
++#define WUJI_PON_RESIN_BIT    0x40U
++
++#define WUJI_BTN_UP           (1U << 0)
++#define WUJI_BTN_DOWN         (1U << 1)
++#define WUJI_BTN_PWR          (1U << 2)
++
++#define WUJI_MENU_COLS        24U
++#define WUJI_MENU_LINES       10U
++#define WUJI_GLYPH_W          6U
++#define WUJI_GLYPH_H          9U
++#define WUJI_MAX_SCALE        10U
++
++typedef enum {
++  WujiModeNormal = 0,
++  WujiModeCharger,
++  WujiModeRecovery,
++  WujiModeUnknown
++} WUJI_BOOT_MODE;
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Ctl;
++  UINT32  InOut;
++  UINT32  Flags;  // bit 0: InOut read (FUNC==0 && OE==0), bit 1: Vol+ active (IN==0)
++} WUJI_GPIO_PROBE_DATA;
++
++typedef struct {
++  volatile UINT32               *Core;
++  volatile UINT32               *ChnlMap;
++  volatile UINT32               *ChnlOwner;
++  volatile UINT32               *Obsrvr;
++  volatile UINT32               *TlmmGpio101;
++  UINT64                        ProbeDataAddr;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *GopOverride;
++  BOOLEAN                       ForceGopFail;
++  BOOLEAN                       (*PollOverride)(OUT UINT32 *Mask, IN VOID *Ctx);
++  VOID                          *Ctx;
++  UINT32                        PollMs;
++  UINT32                        ReleaseMaxMs;
++  UINT32                        StuckMaxMs;
++  UINT32                        TimeoutMs;
++  UINT32                        FailDelayMs;
++  UINT32                        ProbeDelayMs;
++  VOID                          (*ResetOverride)(IN EFI_RESET_TYPE Type, IN EFI_STATUS Status, IN CONST CHAR8 *Reason, IN VOID *Ctx);
++} WUJI_MENU_ENV;
++
++// Compact 5x7 font for menu & probe screens (uppercase, digits, needed lowercase & symbols).
++STATIC CONST UINT8 mWujiFont[128][7] = {
++  [' ']={0,0,0,0,0,0,0},       ['!']={4,4,4,4,4,0,4},
++  ['(']={2,4,8,8,8,4,2},       [')']={8,4,2,2,2,4,8},
++  ['+']={0,4,4,31,4,4,0},      [',']={0,0,0,0,0,4,8},
++  ['-']={0,0,0,31,0,0,0},      ['.']={0,0,0,0,0,4,4},
++  ['/']={1,2,2,4,8,8,16},      [':']={0,4,4,0,4,4,0},
++  ['=']={0,0,31,0,31,0,0},     ['>']={0,16,8,4,8,16,0},
++  ['0']={14,17,19,21,25,17,14},['1']={4,12,4,4,4,4,14},
++  ['2']={14,17,1,6,8,16,31},   ['3']={14,17,1,6,1,17,14},
++  ['4']={2,6,10,18,31,2,2},    ['5']={31,16,30,1,1,17,14},
++  ['6']={6,8,16,30,17,17,14},  ['7']={31,1,2,4,8,8,8},
++  ['8']={14,17,17,14,17,17,14},['9']={14,17,17,15,1,2,12},
++  ['A']={14,17,17,31,17,17,17},['B']={30,17,17,30,17,17,30},
++  ['C']={15,16,16,16,16,16,15},['D']={30,17,17,17,17,17,30},
++  ['E']={31,16,16,30,16,16,31},['F']={31,16,16,30,16,16,16},
++  ['G']={15,16,16,23,17,17,15},['H']={17,17,17,31,17,17,17},
++  ['I']={14,4,4,4,4,4,14},     ['J']={7,2,2,2,2,18,12},
++  ['K']={17,18,20,24,20,18,17},['L']={16,16,16,16,16,16,31},
++  ['M']={17,27,21,21,17,17,17},['N']={17,25,25,21,19,19,17},
++  ['O']={14,17,17,17,17,17,14},['P']={30,17,17,30,16,16,16},
++  ['Q']={14,17,17,17,21,18,13},['R']={30,17,17,30,20,18,17},
++  ['S']={15,16,16,14,1,1,30},  ['T']={31,4,4,4,4,4,4},
++  ['U']={17,17,17,17,17,17,14},['V']={17,17,17,17,17,10,4},
++  ['W']={17,17,17,21,21,21,10},['X']={17,17,10,4,10,17,17},
++  ['Y']={17,17,10,4,4,4,4},    ['Z']={31,1,2,4,8,16,31},
++  ['a']={0,0,14,1,15,17,15},   ['b']={16,16,30,17,17,17,30},
++  ['c']={0,0,14,16,16,16,14},  ['d']={1,1,15,17,17,17,15},
++  ['e']={0,0,14,17,31,16,14},  ['f']={6,8,28,8,8,8,8},
++  ['g']={0,15,17,17,15,1,14},  ['h']={16,16,30,17,17,17,17},
++  ['i']={4,0,12,4,4,4,14},     ['k']={16,16,18,20,24,20,18},
++  ['l']={12,4,4,4,4,4,14},     ['m']={0,0,26,21,21,21,17},
++  ['n']={0,0,30,17,17,17,17},  ['o']={0,0,14,17,17,17,14},
++  ['p']={0,0,30,17,30,16,16},  ['r']={0,0,22,24,16,16,16},
++  ['s']={0,0,15,16,14,1,30},   ['t']={8,8,28,8,8,9,6},
++  ['u']={0,0,17,17,17,19,13},  ['v']={0,0,17,17,17,10,4},
++  ['w']={0,0,17,17,21,21,10},  ['x']={0,0,17,10,4,10,17},
++  ['y']={0,0,17,17,15,1,14},   ['z']={0,0,31,2,4,8,31}
++};
++
++STATIC VOID WujiInitEnv (IN CONST WUJI_MENU_ENV *In, OUT WUJI_MENU_ENV *Out)
++{
++  if (In != NULL) {
++    CopyMem (Out, In, sizeof (*Out));
++  } else {
++    ZeroMem (Out, sizeof (*Out));
++  }
++  if (Out->Core == NULL)        { Out->Core = (volatile UINT32 *)(UINTN)WUJI_SPMI_CORE_PA; }
++  if (Out->ChnlMap == NULL)     { Out->ChnlMap = (volatile UINT32 *)(UINTN)WUJI_SPMI_MAP_PA; }
++  if (Out->ChnlOwner == NULL)   { Out->ChnlOwner = (volatile UINT32 *)(UINTN)WUJI_SPMI_OWNER_PA; }
++  if (Out->Obsrvr == NULL)      { Out->Obsrvr = (volatile UINT32 *)(UINTN)WUJI_SPMI_OBS_PA; }
++  if (Out->TlmmGpio101 == NULL) { Out->TlmmGpio101 = (volatile UINT32 *)(UINTN)WUJI_TLMM_G101_PA; }
++  if (Out->ProbeDataAddr == 0)  { Out->ProbeDataAddr = WUJI_PROBE_DATA_ADDR; }
++  if (Out->PollMs == 0)         { Out->PollMs = 20U; }
++  if (Out->ReleaseMaxMs == 0)   { Out->ReleaseMaxMs = 10000U; }
++  if (Out->StuckMaxMs == 0)     { Out->StuckMaxMs = 60000U; }
++  if (Out->TimeoutMs == 0)      { Out->TimeoutMs = 30000U; }
++  if (Out->FailDelayMs == 0)    { Out->FailDelayMs = 10000U; }
++  if (Out->ProbeDelayMs == 0)   { Out->ProbeDelayMs = 30000U; }
++}
++
++STATIC VOID WujiDoReset (IN CONST WUJI_MENU_ENV *Env, IN EFI_RESET_TYPE Type, IN EFI_STATUS Status, IN CONST CHAR8 *Reason)
++{
++  DEBUG ((DEBUG_ERROR, "WUJIMENU: reset type=%u status=%r reason=%a\n", (UINT32)Type, Status, Reason));
++  if (Env->ResetOverride != NULL) {
++    Env->ResetOverride (Type, Status, Reason, Env->Ctx);
++    return;
++  }
++  gRT->ResetSystem (Type, Status, 0, NULL);
++  CpuDeadLoop ();
++}
++
++// ---- Boot mode classification (FDT bootargs + Android v4 initrd bootconfig) ----
++
++STATIC BOOLEAN WujiTokEq (IN CONST CHAR8 *S, IN UINTN Len, IN CONST CHAR8 *Lit)
++{
++  UINTN N = AsciiStrLen (Lit);
++  return (Len == N) && (CompareMem (S, Lit, N) == 0);
++}
++
++STATIC BOOLEAN WujiInRam (IN UINT64 Addr, IN UINT64 Len)
++{
++  return (Addr >= WUJI_RAM_LO) && (Len <= WUJI_RAM_HI - WUJI_RAM_LO) && (Addr <= WUJI_RAM_HI - Len);
++}
++
++STATIC BOOLEAN WujiClassifyKv (IN CONST CHAR8 *Key, IN UINTN KLen, IN CONST CHAR8 *Val, IN UINTN VLen, IN OUT WUJI_BOOT_MODE *Mode, IN OUT BOOLEAN *SawFnbZero)
++{
++  if (WujiTokEq (Key, KLen, "offmode.charge")) {
++    if (WujiTokEq (Val, VLen, "1")) { *Mode = WujiModeCharger; }
++    else if (!WujiTokEq (Val, VLen, "0")) { *Mode = WujiModeUnknown; return FALSE; }
++  } else if (WujiTokEq (Key, KLen, "androidboot.mode") || WujiTokEq (Key, KLen, "ufsffu.boot_mode")) {
++    if (WujiTokEq (Val, VLen, "charger")) { *Mode = WujiModeCharger; }
++    else if (WujiTokEq (Val, VLen, "recovery")) { *Mode = WujiModeRecovery; }
++    else if (!WujiTokEq (Val, VLen, "normal")) { *Mode = WujiModeUnknown; return FALSE; }
++  } else if (WujiTokEq (Key, KLen, "androidboot.force_normal_boot")) {
++    if (WujiTokEq (Val, VLen, "0")) { *SawFnbZero = TRUE; }
++    else { *Mode = WujiModeUnknown; return FALSE; }
++  }
++  return TRUE;
++}
++
++STATIC BOOLEAN WujiScanBootconfig (IN CONST UINT8 *Data, IN UINT32 Size, IN OUT WUJI_BOOT_MODE *Mode, IN OUT BOOLEAN *SawFnbZero)
++{
++  UINT32 Pos = 0;
++  while (Pos < Size) {
++    while ((Pos < Size) && (Data[Pos] != 0) && ((Data[Pos] <= ' ') || (Data[Pos] == ';'))) { Pos++; }
++    if ((Pos >= Size) || (Data[Pos] == 0)) { break; }
++    if (Data[Pos] == '#') { while ((Pos < Size) && (Data[Pos] != '\n')) { Pos++; } continue; }
++    UINT32 KS = Pos;
++    while ((Pos < Size) && (Data[Pos] > ' ') && (Data[Pos] != '=') && (Data[Pos] != ';') && (Data[Pos] != '#') &&
++           (Data[Pos] != '{') && (Data[Pos] != '}') && (Data[Pos] != '"') && (Data[Pos] != '\'') && (Data[Pos] != '+') && (Data[Pos] != ':')) { Pos++; }
++    UINT32 KE = Pos;
++    if (KE == KS) { return FALSE; }
++    while ((Pos < Size) && ((Data[Pos] == ' ') || (Data[Pos] == '\t'))) { Pos++; }
++    if ((Pos >= Size) || (Data[Pos] != '=')) { return FALSE; }
++    Pos++;
++    while ((Pos < Size) && ((Data[Pos] == ' ') || (Data[Pos] == '\t'))) { Pos++; }
++    if (Pos >= Size) { return FALSE; }
++    UINT32 VS = Pos, VE;
++    if ((Data[Pos] == '"') || (Data[Pos] == '\'')) {
++      UINT8 Q = Data[Pos++]; VS = Pos;
++      while ((Pos < Size) && (Data[Pos] != Q) && (Data[Pos] != '\n') && (Data[Pos] != '\r') && (Data[Pos] != 0)) { Pos++; }
++      if ((Pos >= Size) || (Data[Pos] != Q)) { return FALSE; }
++      VE = Pos++;
++    } else {
++      while ((Pos < Size) && (Data[Pos] > ' ') && (Data[Pos] != ';') && (Data[Pos] != '#') &&
++             (Data[Pos] != '{') && (Data[Pos] != '}') && (Data[Pos] != '"') && (Data[Pos] != '\'')) { Pos++; }
++      VE = Pos;
++      if (VE == VS) { return FALSE; }
++    }
++    while ((Pos < Size) && ((Data[Pos] == ' ') || (Data[Pos] == '\t'))) { Pos++; }
++    if ((Pos < Size) && (Data[Pos] != '\n') && (Data[Pos] != '\r') && (Data[Pos] != ';') && (Data[Pos] != '#') && (Data[Pos] != 0)) { return FALSE; }
++    if (!WujiClassifyKv ((CONST CHAR8 *)(Data + KS), KE - KS, (CONST CHAR8 *)(Data + VS), VE - VS, Mode, SawFnbZero)) { return FALSE; }
++  }
++  return TRUE;
++}
++
++STATIC WUJI_BOOT_MODE WujiDetectBootMode (IN CONST VOID *Fdt)
++{
++  INT32           Chosen, Len = 0, SLen = 0, ELen = 0;
++  CONST CHAR8     *Args;
++  CONST VOID      *SP, *EP;
++  BOOLEAN         WantBc = FALSE, SawFnbZero = FALSE;
++  WUJI_BOOT_MODE  Mode = WujiModeNormal;
++  UINT64          FdtAddr = (UINT64)(UINTN)Fdt;
++
++  if (!WujiInRam (FdtAddr, 40ULL) || ((FdtAddr & 7ULL) != 0) || (FdtCheckHeader (Fdt) != 0)) { return WujiModeUnknown; }
++  UINT32 FdtSz = (UINT32)FdtTotalSize (Fdt);
++  if ((FdtSz < 40U) || (FdtSz > 0x200000U) || !WujiInRam (FdtAddr, FdtSz)) { return WujiModeUnknown; }
++  Chosen = FdtPathOffset (Fdt, "/chosen");
++  if (Chosen < 0) { return WujiModeUnknown; }
++  Args = (CONST CHAR8 *)FdtGetProp (Fdt, Chosen, "bootargs", &Len);
++  if ((Args == NULL) || (Len <= 0)) { return WujiModeUnknown; }
++
++  for (INT32 i = 0; (i < Len) && (Args[i] != '\0'); ) {
++    while ((i < Len) && (Args[i] != '\0') && ((UINT8)Args[i] <= ' ')) { i++; }
++    INT32 Ws = i;
++    while ((i < Len) && ((UINT8)Args[i] > ' ')) { i++; }
++    INT32 WLen = i - Ws;
++    if (WLen == 0) { break; }
++    if (WujiTokEq (Args + Ws, (UINTN)WLen, "bootconfig")) { WantBc = TRUE; continue; }
++    for (INT32 j = 0; j < WLen; j++) {
++      if (Args[Ws + j] == '=') {
++        BOOLEAN DummyFnb = FALSE;
++        if (!WujiClassifyKv (Args + Ws, (UINTN)j, Args + Ws + j + 1, (UINTN)(WLen - j - 1), &Mode, &DummyFnb)) { return WujiModeUnknown; }
++        break;
++      }
++    }
++  }
++  if (Mode != WujiModeNormal) { return Mode; }
++  if (!WantBc) { return WujiModeUnknown; }
++
++  SP = FdtGetProp (Fdt, Chosen, "linux,initrd-start", &SLen);
++  EP = FdtGetProp (Fdt, Chosen, "linux,initrd-end", &ELen);
++  if ((SP == NULL) || (EP == NULL) || ((SLen != 4) && (SLen != 8)) || ((ELen != 4) && (ELen != 8))) { return WujiModeUnknown; }
++  UINT64 Start = (SLen == 8) ? Fdt64ToCpu (ReadUnaligned64 (SP)) : Fdt32ToCpu (ReadUnaligned32 (SP));
++  UINT64 End   = (ELen == 8) ? Fdt64ToCpu (ReadUnaligned64 (EP)) : Fdt32ToCpu (ReadUnaligned32 (EP));
++  if ((End <= Start) || !WujiInRam (Start, End - Start) || (End - Start < 20ULL)) { return WujiModeUnknown; }
++  CONST UINT8 *Tr = (CONST UINT8 *)(UINTN)(End - 20ULL);
++  if (CompareMem (Tr + 8, "#BOOTCONFIG\n", 12) != 0) { return WujiModeUnknown; }
++  UINT32 Sz = ReadUnaligned32 ((CONST UINT32 *)Tr);
++  UINT32 Cs = ReadUnaligned32 ((CONST UINT32 *)(Tr + 4));
++  if ((Sz == 0) || (Sz > 32768U) || ((UINT64)Sz + 20ULL > End - Start)) { return WujiModeUnknown; }
++  CONST UINT8 *Bc = (CONST UINT8 *)(UINTN)(End - 20ULL - Sz);
++  UINT32 Sum = 0;
++  for (UINT32 k = 0; k < Sz; k++) { Sum += Bc[k]; }
++  if ((Sum != Cs) || !WujiScanBootconfig (Bc, Sz, &Mode, &SawFnbZero)) { return WujiModeUnknown; }
++  return ((Mode == WujiModeNormal) && !SawFnbZero) ? WujiModeUnknown : Mode;
++}
++
++// ---- SM8850 SPMI v8 read-only PON observer + TLMM GPIO 101 ----
++
++typedef struct {
++  BOOLEAN  Ready;
++  INT32    PonApid;
++  UINT32   ArbVer;
++  UINT32   ApidCount;
++  UINT32   GpioCtl;
++  UINT8    PonRtSts;
++  CONST CHAR8 *Err;
++} WUJI_BTN_STATE;
++
++STATIC INT32 WujiSpmiObsRead8 (IN CONST WUJI_MENU_ENV *Env, IN INT32 Apid, IN UINT8 Reg, OUT UINT8 *Val)
++{
++  volatile UINT32 *Ch = Env->Obsrvr + ((WUJI_SPMI_OBS_STRIDE * (UINT32)Apid) / 4U);
++  for (UINT32 Try = 0; Try < 3U; Try++) {
++    Ch[0] = (1U << 27) | ((UINT32)Reg << 4);  // EXT_READL, bc=0 (1 byte)
++    MemoryFence ();
++    gBS->Stall (WUJI_SPMI_SETTLE_US);         // wait 5 us so stale DONE from prior cmd is not read
++    INT32 Rc = 1;
++    for (UINT32 n = 0; n < WUJI_SPMI_POLL_STEPS; n++) {
++      UINT32 St = Ch[0x08 / 4];
++      if ((St & 1U) != 0) { Rc = ((St & 0x0EU) != 0) ? 2 : 0; break; }
++      gBS->Stall (WUJI_SPMI_SETTLE_US);
++    }
++    if (Rc == 0) { *Val = (UINT8)Ch[0x18 / 4]; return 0; }
++  }
++  return -1;
++}
++
++STATIC BOOLEAN WujiBtnInit (IN CONST WUJI_MENU_ENV *Env, OUT WUJI_BTN_STATE *S)
++{
++  ZeroMem (S, sizeof (*S));
++  S->PonApid = -1;
++  if (Env->PollOverride != NULL) {
++    UINT32 Dummy = 0;
++    if (!Env->PollOverride (&Dummy, Env->Ctx)) { S->Err = "button poll failed"; return FALSE; }
++    S->Ready = TRUE;
++    return TRUE;
++  }
++  S->ArbVer = Env->Core[0];
++  S->ApidCount = Env->Core[1] & 0x1FFFU;
++  if ((S->ArbVer < WUJI_SPMI_V8_MIN) || (S->ApidCount == 0) || (S->ApidCount > WUJI_SPMI_MAX_APIDS)) {
++    S->Err = "SPMI v8 arbiter invalid";
++    return FALSE;
++  }
++  for (UINT32 i = 0; i < S->ApidCount; i++) {
++    UINT32 Map = Env->ChnlMap[i];
++    if ((Map == 0) || ((Map & 0x1FFFU) != WUJI_SPMI_PON_PPID)) { continue; }
++    if ((S->PonApid < 0) || ((Env->ChnlOwner[i] & 7U) == 0)) { S->PonApid = (INT32)i; }
++  }
++  if (S->PonApid < 0) { S->Err = "SPMI PON APID missing"; return FALSE; }
++  if (WujiSpmiObsRead8 (Env, S->PonApid, WUJI_PON_RT_STS, &S->PonRtSts) != 0) {
++    S->Err = "SPMI PON read failed";
++    return FALSE;
++  }
++  S->GpioCtl = Env->TlmmGpio101[0];
++  if (((S->GpioCtl & 0x3CU) != 0) || ((S->GpioCtl & 0x200U) != 0)) {
++    S->Err = "TLMM GPIO101 not input";
++    return FALSE;
++  }
++  S->Ready = TRUE;
++  return TRUE;
++}
++
++STATIC BOOLEAN WujiBtnPoll (IN CONST WUJI_MENU_ENV *Env, IN CONST WUJI_BTN_STATE *S, OUT UINT32 *Mask)
++{
++  *Mask = 0;
++  if (Env->PollOverride != NULL) {
++    return Env->PollOverride (Mask, Env->Ctx);
++  }
++  UINT8 Pon = 0;
++  if (WujiSpmiObsRead8 (Env, S->PonApid, WUJI_PON_RT_STS, &Pon) != 0) { return FALSE; }
++  if ((Pon & WUJI_PON_PWR_BIT) != 0)   { *Mask |= WUJI_BTN_PWR; }
++  if ((Pon & WUJI_PON_RESIN_BIT) != 0) { *Mask |= WUJI_BTN_DOWN; }
++  if ((Env->TlmmGpio101[1] & 1U) == 0) { *Mask |= WUJI_BTN_UP; }
++  return TRUE;
++}
++
++// ---- Portrait large-font GOP renderer ----
++
++STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL *WujiGetGop (IN CONST WUJI_MENU_ENV *Env)
++{
++  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
++  if (Env->ForceGopFail) { return NULL; }
++  if (Env->GopOverride != NULL) { return Env->GopOverride; }
++  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop))) { return NULL; }
++  return Gop;
++}
++
++STATIC BOOLEAN WujiDrawLines (
++  IN CONST WUJI_MENU_ENV  *Env,
++  IN CONST CHAR8 *CONST   *Lines,
++  IN UINTN                Count,
++  IN INTN                 HighlightRow
++  )
++{
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop = WujiGetGop (Env);
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg   = { 44, 24, 14, 0 };
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg   = { 245, 245, 245, 0 };
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Tit  = { 255, 220, 110, 0 };
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL SelB = { 195, 105, 28, 0 };
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL SelF = { 255, 255, 255, 0 };
++
++  DEBUG ((DEBUG_ERROR, "WUJIMENU_SCREEN:\n"));
++  for (UINTN i = 0; i < Count; i++) {
++    DEBUG ((DEBUG_ERROR, "  %a\n", Lines[i]));
++  }
++  if ((Gop == NULL) || (Gop->Blt == NULL) || (Gop->Mode == NULL) || (Gop->Mode->Info == NULL)) {
++    return FALSE;
++  }
++
++  UINTN W = Gop->Mode->Info->HorizontalResolution;
++  UINTN H = Gop->Mode->Info->VerticalResolution;
++  UINTN BW = WUJI_GLYPH_W * WUJI_MENU_COLS;
++  UINTN S = WUJI_MAX_SCALE;
++  while ((S > 0) && ((BW * S > W) || (WUJI_GLYPH_H * S * WUJI_MENU_LINES > H))) { S--; }
++  if (S == 0) { return FALSE; }
++
++  if (EFI_ERROR (Gop->Blt (Gop, &Bg, EfiBltVideoFill, 0, 0, 0, 0, W, H, 0))) { return FALSE; }
++
++  UINTN StripW = BW * S;
++  UINTN StripH = WUJI_GLYPH_H * S;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Strip = AllocatePool (StripW * StripH * sizeof (*Strip));
++  if (Strip == NULL) { return FALSE; }
++
++  UINTN X = (W - StripW) / 2U;
++  UINTN Y = (H - StripH * WUJI_MENU_LINES) / 2U;
++  BOOLEAN Ok = TRUE;
++
++  for (UINTN Row = 0; (Row < WUJI_MENU_LINES) && Ok; Row++) {
++    CONST CHAR8 *Txt = (Row < Count) ? Lines[Row] : "";
++    BOOLEAN Sel = ((INTN)Row == HighlightRow);
++    EFI_GRAPHICS_OUTPUT_BLT_PIXEL RBg = Sel ? SelB : Bg;
++    EFI_GRAPHICS_OUTPUT_BLT_PIXEL RFg = Sel ? SelF : ((Row == 0) ? Tit : Fg);
++    for (UINTN Col = 0; Col < WUJI_MENU_COLS; Col++) {
++      UINT8 Ch = (*Txt != '\0') ? (UINT8)(*Txt++) : (UINT8)' ';
++      if (Ch >= 128U) { Ch = (UINT8)'?'; }
++      for (UINTN Py = 0; Py < StripH; Py++) {
++        UINTN Gr = Py / S;
++        UINT8 Bits = ((Gr >= 1U) && (Gr <= 7U)) ? mWujiFont[Ch][Gr - 1U] : 0;
++        for (UINTN Px = 0; Px < WUJI_GLYPH_W * S; Px++) {
++          UINTN Gc = Px / S;
++          BOOLEAN On = (Gc < 5U) && ((Bits & (16U >> Gc)) != 0);
++          Strip[Py * StripW + Col * WUJI_GLYPH_W * S + Px] = On ? RFg : RBg;
++        }
++      }
++    }
++    if (EFI_ERROR (Gop->Blt (Gop, Strip, EfiBltBufferToVideo, 0, 0, X, Y, StripW, StripH, 0))) { Ok = FALSE; }
++    Y += StripH;
++  }
++
++  FreePool (Strip);
++  return Ok;
++}
++
++STATIC VOID WujiMenuFail (IN CONST WUJI_MENU_ENV *Env, IN CONST CHAR8 *Reason)
++{
++  CHAR8 L2[32], L4[32];
++  AsciiSPrint (L2, sizeof (L2), "%a", Reason);
++  AsciiSPrint (L4, sizeof (L4), "Reset in %us...", Env->FailDelayMs / 1000U);
++  CONST CHAR8 *Lines[] = { "WUJI MENU ERROR", "", L2, "", L4 };
++  (VOID)WujiDrawLines (Env, Lines, ARRAY_SIZE (Lines), -1);
++  gBS->Stall ((UINTN)Env->FailDelayMs * 1000U);
++  WujiDoReset (Env, EfiResetCold, EFI_DEVICE_ERROR, Reason);
++}
++
++STATIC BOOLEAN WujiDrawMenuPage (
++  IN CONST WUJI_MENU_ENV  *Env,
++  IN BOOLEAN              AllowMac,
++  IN CONST CHAR8 *CONST   *Items,
++  IN UINTN                ItemCount,
++  IN UINTN                Cursor,
++  IN CONST CHAR8          *Footer
++  )
++{
++  CHAR8 Rows[4][32];
++  CONST CHAR8 *Lines[10];
++  UINTN N = 0;
++  Lines[N++] = AllowMac ? "WUJI BOOT MENU" : "WUJI SAFE MENU";
++  Lines[N++] = AllowMac ? "--------------------" : "No macOS (non-normal)";
++  for (UINTN i = 0; i < ItemCount; i++) {
++    AsciiSPrint (Rows[i], sizeof (Rows[i]), " %a %a", (i == Cursor) ? ">" : " ", Items[i]);
++    Lines[N++] = Rows[i];
++  }
++  Lines[N++] = "";
++  Lines[N++] = Footer;
++  if (!WujiDrawLines (Env, Lines, N, (INTN)(2U + Cursor))) {
++    WujiMenuFail (Env, "display failed");
++    return FALSE;
++  }
++  return TRUE;
++}
++
++// ArmArchTimerLib reads the free-running counter even when timer interrupts stop.
++STATIC BOOLEAN WujiTimerExpired (IN UINT64 Start, IN UINT32 Ms)
++{
++  return GetTimeInNanoSecond (GetPerformanceCounter () - Start) >= (UINT64)Ms * 1000000ULL;
++}
++
++// Returns TRUE ONLY when user confirms macOS in normal boot mode. All other outcomes reset/shutdown.
++STATIC BOOLEAN WujiRunBootMenu (IN CONST VOID *Fdt, IN CONST WUJI_MENU_ENV *EnvIn OPTIONAL)
++{
++  WUJI_MENU_ENV   Env;
++  WUJI_BTN_STATE  Btn;
++  WUJI_BOOT_MODE  Mode;
++  BOOLEAN         AllowMac, WarnedStuck = FALSE, HaveRaw = FALSE, ReadFailActive = FALSE;
++  CONST CHAR8     *NormalItems[] = { "Android", "macOS", "Restart", "Power off" };
++  CONST CHAR8     *SafeItems[]   = { "Restart", "Power off" };
++  CONST CHAR8 *CONST *Items;
++  UINTN           ItemCount, Cursor = 0;
++  UINT32          QuietPolls = 0, PrevRaw = 0, Stable = 0, PrevStable = 0;
++  UINT64          ReleaseStart, IdleStart, FailStart = 0;
++
++  WujiInitEnv (EnvIn, &Env);
++  Mode = WujiDetectBootMode (Fdt);
++  AllowMac = (Mode == WujiModeNormal);
++  Items = AllowMac ? NormalItems : SafeItems;
++  ItemCount = AllowMac ? ARRAY_SIZE (NormalItems) : ARRAY_SIZE (SafeItems);
++
++  if (!WujiDrawMenuPage (&Env, AllowMac, Items, ItemCount, Cursor, "Release Vol+ key...")) { return FALSE; }
++  if (!WujiBtnInit (&Env, &Btn)) {
++    WujiMenuFail (&Env, Btn.Err != NULL ? Btn.Err : "button init failed");
++    return FALSE;
++  }
++
++  // Wait for held key release: warn at 10 s ("Release Volume Up"), power off at 60 s (no reboot loop).
++  ReleaseStart = GetPerformanceCounter ();
++  for (;;) {
++    UINT32 Mask = 0;
++    if (!WujiBtnPoll (&Env, &Btn, &Mask)) {
++      QuietPolls = 0;
++      if (!ReadFailActive) { ReadFailActive = TRUE; FailStart = GetPerformanceCounter (); }
++      if (WujiTimerExpired (FailStart, Env.TimeoutMs)) {
++        WujiMenuFail (&Env, "button read failed");
++        return FALSE;
++      }
++    } else {
++      ReadFailActive = FALSE;
++      if (Mask == 0) { if (++QuietPolls >= 5U) { break; } } else { QuietPolls = 0; }
++    }
++    if (!WarnedStuck && WujiTimerExpired (ReleaseStart, Env.ReleaseMaxMs)) {
++      WarnedStuck = TRUE;
++      if (!WujiDrawMenuPage (&Env, AllowMac, Items, ItemCount, Cursor, "Release Volume Up")) {
++        return FALSE;
++      }
++    }
++    if (WujiTimerExpired (ReleaseStart, Env.StuckMaxMs)) {
++      CONST CHAR8 *Off[] = { "WUJI BOOT MENU", "", "Key stuck: Power off" };
++      (VOID)WujiDrawLines (&Env, Off, ARRAY_SIZE (Off), -1);
++      WujiDoReset (&Env, EfiResetShutdown, EFI_TIMEOUT, "key stuck shutdown");
++      return FALSE;
++    }
++    gBS->Stall ((UINTN)Env.PollMs * 1000U);
++  }
++
++  if (!WujiDrawMenuPage (&Env, AllowMac, Items, ItemCount, Cursor, "Vol:Move  Pwr:OK 30s")) { return FALSE; }
++
++  // Interactive loop: real 30 s inactivity timeout; only valid single-key moves extend timeout.
++  ReadFailActive = FALSE;
++  IdleStart = GetPerformanceCounter ();
++  while (!WujiTimerExpired (IdleStart, Env.TimeoutMs)) {
++    UINT32 Raw = 0;
++    if (!WujiBtnPoll (&Env, &Btn, &Raw)) {
++      HaveRaw = FALSE; PrevRaw = 0; ReadFailActive = TRUE;
++    } else {
++      ReadFailActive = FALSE;
++      if (HaveRaw && (Raw == PrevRaw)) { Stable = Raw; }
++      PrevRaw = Raw; HaveRaw = TRUE;
++
++      UINT32 Edge = Stable & ~PrevStable;
++      PrevStable = Stable;
++      if (((Edge & WUJI_BTN_UP) != 0) && (Stable == WUJI_BTN_UP)) {
++        IdleStart = GetPerformanceCounter ();
++        Cursor = (Cursor == 0) ? (ItemCount - 1U) : (Cursor - 1U);
++        if (!WujiDrawMenuPage (&Env, AllowMac, Items, ItemCount, Cursor, "Vol:Move  Pwr:OK 30s")) { return FALSE; }
++      } else if (((Edge & WUJI_BTN_DOWN) != 0) && (Stable == WUJI_BTN_DOWN)) {
++        IdleStart = GetPerformanceCounter ();
++        Cursor = (Cursor + 1U >= ItemCount) ? 0 : (Cursor + 1U);
++        if (!WujiDrawMenuPage (&Env, AllowMac, Items, ItemCount, Cursor, "Vol:Move  Pwr:OK 30s")) { return FALSE; }
++      } else if (((Edge & WUJI_BTN_PWR) != 0) && (Stable == WUJI_BTN_PWR)) {
++        CONST CHAR8 *Sel = Items[Cursor];
++        if (AllowMac && (AsciiStrCmp (Sel, "macOS") == 0)) {
++          CONST CHAR8 *Go[] = { "WUJI BOOT MENU", "", "Booting macOS..." };
++          (VOID)WujiDrawLines (&Env, Go, ARRAY_SIZE (Go), -1);
++          return TRUE;
++        }
++        if (AsciiStrCmp (Sel, "Power off") == 0) {
++          CONST CHAR8 *Off[] = { "WUJI BOOT MENU", "", "Powering off..." };
++          (VOID)WujiDrawLines (&Env, Off, ARRAY_SIZE (Off), -1);
++          WujiDoReset (&Env, EfiResetShutdown, EFI_SUCCESS, "menu power off");
++          return FALSE;
++        }
++        CONST CHAR8 *Rst[] = { "WUJI BOOT MENU", "", (AsciiStrCmp (Sel, "Android") == 0) ? "Booting Android..." : "Restarting..." };
++        (VOID)WujiDrawLines (&Env, Rst, ARRAY_SIZE (Rst), -1);
++        WujiDoReset (&Env, EfiResetCold, EFI_SUCCESS, Sel);
++        return FALSE;
++      }
++    }
++    gBS->Stall ((UINTN)Env.PollMs * 1000U);
++  }
++
++  if (ReadFailActive) {
++    CONST CHAR8 *Rf[] = { "WUJI MENU ERROR", "", "button read failed", "", "Resetting..." };
++    (VOID)WujiDrawLines (&Env, Rf, ARRAY_SIZE (Rf), -1);
++    WujiDoReset (&Env, EfiResetCold, EFI_DEVICE_ERROR, "button read failed");
++    return FALSE;
++  }
++  CONST CHAR8 *To[] = { "WUJI BOOT MENU", "", "Timeout - resetting..." };
++  (VOID)WujiDrawLines (&Env, To, ARRAY_SIZE (To), -1);
++  WujiDoReset (&Env, EfiResetCold, EFI_TIMEOUT, "menu timeout");
++  return FALSE;
++}
++
++// ---- GPIO Probe screen (30 s display then cold reset, zero writes to disk or 0x48) ----
++
++STATIC VOID WujiRunGpioProbe (IN CONST VOID *Fdt, IN CONST WUJI_MENU_ENV *EnvIn OPTIONAL)
++{
++  WUJI_MENU_ENV         Env;
++  WUJI_GPIO_PROBE_DATA  ShimProbe;
++  WUJI_BTN_STATE        Btn;
++  WUJI_BOOT_MODE        Mode;
++  UINT32                UefiCtl, UefiIn = 0xFFFFFFFFU;
++  BOOLEAN               UefiInOk;
++  CHAR8                 L1[32], L2[32], L3[32], L4[32], L5[32], L6[32], L7[32], L8[32];
++  CONST CHAR8           *ModeStr;
++
++  WujiInitEnv (EnvIn, &Env);
++  CopyMem (&ShimProbe, (CONST VOID *)(UINTN)Env.ProbeDataAddr, sizeof (ShimProbe));
++  Mode = WujiDetectBootMode (Fdt);
++  ModeStr = (Mode == WujiModeNormal) ? "NORMAL" : (Mode == WujiModeCharger) ? "CHARGER" : (Mode == WujiModeRecovery) ? "RECOVERY" : "UNKNOWN";
++
++  UefiCtl = Env.TlmmGpio101[0];
++  UefiInOk = ((UefiCtl & 0x3CU) == 0) && ((UefiCtl & 0x200U) == 0);
++  if (UefiInOk) { UefiIn = Env.TlmmGpio101[1]; }
++
++  BOOLEAN BtnOk = WujiBtnInit (&Env, &Btn);
++
++  if (ShimProbe.Magic == WUJI_PROBE_MAGIC) {
++    AsciiSPrint (L1, sizeof (L1), "SHIM CTL:%08x", ShimProbe.Ctl);
++    AsciiSPrint (L2, sizeof (L2), "SHIM IN: %08x", ShimProbe.InOut);
++    AsciiSPrint (L3, sizeof (L3), "S:F=%u OE=%u V+=%u", (ShimProbe.Ctl >> 2) & 0xFU, (ShimProbe.Ctl >> 9) & 1U, (ShimProbe.Flags >> 1) & 1U);
++  } else {
++    AsciiSPrint (L1, sizeof (L1), "SHIM MAGIC:%08x", ShimProbe.Magic);
++    AsciiSPrint (L2, sizeof (L2), "SHIM NO DATA");
++    AsciiSPrint (L3, sizeof (L3), "S:INVALID");
++  }
++  AsciiSPrint (L4, sizeof (L4), "UEFI CTL:%08x", UefiCtl);
++  AsciiSPrint (L5, sizeof (L5), "UEFI IN: %08x", UefiIn);
++  if (BtnOk) {
++    AsciiSPrint (L6, sizeof (L6), "PON APID=%d RT=%02x", Btn.PonApid, Btn.PonRtSts);
++  } else {
++    AsciiSPrint (L6, sizeof (L6), "SPMI:%a", Btn.Err != NULL ? Btn.Err : "ERR");
++  }
++  AsciiSPrint (L7, sizeof (L7), "MODE: %a", ModeStr);
++  AsciiSPrint (L8, sizeof (L8), "Reset in %us...", Env.ProbeDelayMs / 1000U);
++
++  CONST CHAR8 *Lines[] = { "WUJI GPIO PROBE", L1, L2, L3, L4, L5, L6, L7, L8 };
++  (VOID)WujiDrawLines (&Env, Lines, ARRAY_SIZE (Lines), -1);
++  gBS->Stall ((UINTN)Env.ProbeDelayMs * 1000U);
++  WujiDoReset (&Env, EfiResetCold, EFI_SUCCESS, "gpio probe done");
++}
++
++#endif

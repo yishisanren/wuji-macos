@@ -1,0 +1,17 @@
+diff --git a/Platforms/Lenovo/wujiPkg/wuji.dsc b/Platforms/Lenovo/wujiPkg/wuji.dsc
+index d48656402b34a1bda8efc90d872efcece238eec4..3350497408bdd86b5698985915aa1c976da97d83 100644
+--- a/Platforms/Lenovo/wujiPkg/wuji.dsc
++++ b/Platforms/Lenovo/wujiPkg/wuji.dsc
+@@ -92,7 +92,11 @@
+   UniXNUPkg/Application/UniXNU/UniXNU.inf
+   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   DarwinBootPkg/Driver/DarwinBoot.inf
+-  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf {
++    <LibraryClasses>
++      ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
++      NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
++  }
+   MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   FatPkg/EnhancedFatDxe/Fat.inf

@@ -4,7 +4,7 @@
       "data-reset=0",
       "wuji-f=0x15E200EF",
       "pandora_gpu_metal=1",
-      "wuji-dp=2",
+      "wuji-dp=3",
       "wuji-autoreset=31536000",
       "memory-outside=0",
       "wuji-dp-low=1",
@@ -62,6 +62,17 @@
       "wuji-autoreset=600"
     ]
   },
+  "dualboot": {
+    "format": 1,
+    "loaders": [
+      {
+        "abl": "8c23d4fdca37a9e49f01721242564176dd245fc286a02ae49083c6cdda7a2a7b",
+        "efisp": "4df183594a63af28c681e48b1d9fdb0305ee055ea8fde92118a1e0af7a5f6f17"
+      }
+    ],
+    "menu_fd": "uefi/menu.fd",
+    "shim": "kernel/auto-daily.bin"
+  },
   "extra_trust_cdhashes": [
     "0a4630aaaab10030f685f1d6ed696868f4c67c3e",
     "834a1a735d7043b45149b30d67b2a3645f81e766",
@@ -118,7 +129,7 @@
     ],
     "early_security_init": "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4",
     "kernel_base": "kernel/kernel-base.macho",
-    "prelinked_sha256": "8b141dedbdf67ffee3a2b84de82d619d7c0ab1c13649720a9b415ed96f0f6cc4",
+    "prelinked_sha256": "a591eb2c06a07776583f105d63b17cc2a44fc2d627c3ff599ae31b910f8f0adf",
     "roots": [
       "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
       "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless",

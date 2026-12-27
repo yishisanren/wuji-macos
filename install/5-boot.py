@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""5-boot.py: re-verify tablet extents/block0/RAM rules + RTC offset + fastboot getvar unlocked, then fastboot boot."""
+"""5-boot.py: re-verify tablet extents/block0/RAM rules + owner stamp + RTC offset + fastboot getvar unlocked, then fastboot boot."""
 from __future__ import annotations
 import os, re, sys, time, tempfile
 from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(_HERE))
-import wuji_common as paths
+import wuji_common as paths, wuji_owner as owner
 from wuji_common import (cli, BLOCK, DEV, adb, args, atomic_write, check_live, check_pin, command, fail, fastboot,
-    inspect_tablet, live_file, record, release_json, select_device, sha256, su, check_args_rules, update_fat32_file, verify_boot_image)
+    inspect_tablet, live_file, record, release_json, same_release, select_device, sha256, su, check_args_rules, update_fat32_file, verify_boot_image)
 from logs import pull_and_decode
 from wuji_pack_lib import read_fat32_file, reseed_image
 
@@ -64,6 +64,7 @@ def main():
         p.add_argument('--no-pull', action='store_true', help='回安卓后不自动拉取解码日志')
     ns = args('启动前重查平板位置、块 0、内存规则与 fastboot 解锁，再 fastboot boot', _extra)
     rel, img = release_json(), ns.work / 'out' / ('boot-first.img' if ns.first else 'boot.img')
+    same_release(ns,__file__,'wuji_common.py','wuji_owner.py','wuji_boot_lib.py','wuji_pack_lib.py','logs.py')
     if not img.is_file(): fail('PREREQ_PACK', f'缺少启动镜像: {img}', f'先运行 4-pack.py{" --first" if ns.first else ""}')
     m = record(ns.work,complete=True)
     raw = bytearray(img.read_bytes())
@@ -90,6 +91,7 @@ def main():
         reseed_image(raw)
         verify_boot_image(raw,ns.work,first=ns.first)
     except (ValueError,KeyError,OSError): fail('IMAGE_INVALID','发送前复核失败','请重打启动镜像')
+    owner.stamp_for_boot(ns,m,raw)
     with tempfile.NamedTemporaryFile(dir=img.parent,prefix='.boot-',suffix='.img',delete_on_close=False) as tmp:
         tmp.write(raw)
         tmp.close()
@@ -100,7 +102,7 @@ def main():
             r = fastboot('devices', serial=None, timeout=15, check=False)
             if any(ln.split()[:1] == [serial] for ln in (r.stdout + r.stderr).decode('utf-8', 'replace').splitlines() if ln.strip()): break
             time.sleep(1)
-        else: fail('FB_TIMEOUT', '90s 内未检测到 fastboot 设备', '安装 Google USB / Android Bootloader Interface 驱动' if os.name == 'nt' else '检查左侧 USB 口')
+        else: fail('FB_TIMEOUT', '90s 内未检测到 fastboot 设备', '安装 Google USB / Android Bootloader Interface 驱动' if os.name == 'nt' else '检查长边中间的 USB 口')
         prod, unlocked = _fb_var('product', serial).lower(), _fb_var('unlocked', serial).lower()
         if prod != 'wuji' or unlocked != 'yes':
             fastboot('reboot', serial=serial, check=False)

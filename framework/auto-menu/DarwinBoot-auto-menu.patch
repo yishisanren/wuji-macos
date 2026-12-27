@@ -1,0 +1,145 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 28c290ab7488c95c8a2fedbf272ed97b919623b3..e0dd3650cdefa33449fc7b576308dc0533b9d268 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -71,6 +71,11 @@ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size,
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
++#if defined (__aarch64__)
++#define READ_RNDR(Val, Ok)  __asm__ volatile ("mrs %0, s3_3_c2_c4_0\ncset %w1, ne\n" : "=r" (Val), "=r" (Ok) : : "cc")
++#else
++#define READ_RNDR(Val, Ok)  do { (Val) = 0; (Ok) = 0; } while (FALSE)
++#endif
+ 
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+@@ -296,7 +301,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *SeedOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -311,6 +316,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   UINTN  ExcludedCandidate;
+   UINTN  ExcludedLength;
+   UINTN  InputsCandidate;
++  UINTN  SeedCandidate = MAX_UINTN;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -378,6 +384,9 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+           !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
+       InputsCandidate = *Offset;
+     }
++    if ((AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "random-seed") == 0) && (Length == 256) && (SeedCandidate == MAX_UINTN)) {
++      SeedCandidate = *Offset;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -416,9 +425,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     if ((Path != 1) || (*InputsOffset != MAX_UINTN)) { return FALSE; }
+     *InputsOffset = InputsCandidate;
+   }
++  if ((Path == 1) && (SeedCandidate != MAX_UINTN) && (*SeedOffset == MAX_UINTN)) { *SeedOffset = SeedCandidate; }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset, SeedOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -658,6 +668,22 @@ DescribeWindow (
+ STATIC CONST EFI_GUID mEntryArgumentHobGuid = {
+   0xDAEE82E6, 0x8090, 0x4E72, { 0xBF, 0xB9, 0x78, 0xC1, 0x3C, 0xD4, 0xE3, 0x59 }
+ };
++STATIC CONST EFI_GUID mEmbeddedDiskProtocolGuid = {
++  0x7A4B9F12, 0x6C3E, 0x4D8A, { 0x91, 0x5E, 0x2B, 0x7C, 0x8F, 0x04, 0xD3, 0x19 }
++};
++typedef struct { UINT64 Base, Size; } WUJI_EMBEDDED_DISK;
++
++STATIC EFI_STATUS DarwinFillRndrSeed (UINT8 *Out, UINTN Size)
++{
++  if (((READ_SYSREG (id_aa64isar0_el1) >> 60) & 0xFU) == 0) { return EFI_UNSUPPORTED; }
++  for (UINTN Off = 0; Off < Size; Off += 8) {
++    UINT64 Val = 0; UINT32 Ok = 0;
++    for (UINTN Try = 0; (Try < 64) && (Ok == 0); Try++) { READ_RNDR (Val, Ok); }
++    if (Ok == 0) { return EFI_DEVICE_ERROR; }
++    WriteUnaligned64 ((UINT64 *)(Out + Off), Val);
++  }
++  return EFI_SUCCESS;
++}
+ 
+ // Where the loader's inputs lie (LoaderInputs.h). The initrd is the caller's buffer. The payload RAM disk is
+ // the range the first-stage loader's device tree names, rounded up to whole sectors as the firmware's block
+@@ -822,6 +848,7 @@ LocateInputs (
+ {
+   EFI_BLOCK_IO_PROTOCOL    *BlockIo;
+   EFI_DECOMPRESS_PROTOCOL  *Decompress;
++  WUJI_EMBEDDED_DISK       *Emb;
+   UINT64                   Start;
+   UINT64                   End;
+   UINT64                   RawSize;
+@@ -837,6 +864,14 @@ LocateInputs (
+     Inputs[DARWIN_INPUT_INITRD].Size = Request->RamdiskSize;
+     Inputs[DARWIN_INPUT_INITRD].State = DARWIN_INPUT_LOCATED | DARWIN_INPUT_VERIFIED;
+   }
++  if (!EFI_ERROR (gBS->HandleProtocol (Request->Volume, (EFI_GUID *)&mEmbeddedDiskProtocolGuid, (VOID **)&Emb))) {
++    if ((Emb == NULL) || (Emb->Size == 0) || ((Emb->Size % sizeof (Sector)) != 0) ||
++        (Emb->Base > MAX_UINT64 - Emb->Size) ||
++        (DarwinReadableRamRun (Map, MapSize, Stride, Emb->Base, Emb->Size) < Emb->Size)) { return; }
++    Start = Emb->Base;
++    Size = Emb->Size;
++    goto VerifyRaw;
++  }
+   if ((Tree == 0) || !DarwinFdtInitrd ((CONST UINT8 *)(UINTN)Tree, &Start, &End)) { return; }
+   RawSize = End - Start;
+   if ((RawSize == 0) || (DarwinReadableRamRun (Map, MapSize, Stride, Start, RawSize) < RawSize)) { return; }
+@@ -857,6 +892,7 @@ LocateInputs (
+   }
+   if ((RawSize > MAX_UINT64 - 511) || (ALIGN_VALUE (RawSize, 512) > MAX_UINT64 - Start)) { return; }
+   Size = ALIGN_VALUE (RawSize, 512);
++VerifyRaw:
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].Base = Start;
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size = Size;
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State = DARWIN_INPUT_LOCATED;
+@@ -943,6 +979,8 @@ Boot (
+   UINT64                          Allocated;
+   UINT64                          Cursor;
+   UINTN                           InputsOffset;
++  UINTN                           SeedOffset;
++  WUJI_EMBEDDED_DISK              *EmbDisk;
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+@@ -1026,10 +1064,11 @@ Boot (
+   ExcludedOffset = MAX_UINTN;
+   ExcludedCapacity = 0;
+   InputsOffset = MAX_UINTN;
++  SeedOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) {
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset, &SeedOffset) || (Offset != TreeSize)) {
+     if ((WindowSize != 0) && !DarwinWindowSizeValid (WindowSize)) { REFUSE (EFI_COMPROMISED_DATA, STOP_LIMIT, WindowSize, DARWIN_WINDOW_MAX); }
+     Status = EFI_COMPROMISED_DATA;
+     goto Fail;
+@@ -1170,6 +1209,13 @@ Boot (
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  if (!EFI_ERROR (gBS->HandleProtocol (Request->Volume, (EFI_GUID *)&mEmbeddedDiskProtocolGuid, (VOID **)&EmbDisk))) {
++    if (SeedOffset == MAX_UINTN) { REFUSE (EFI_COMPROMISED_DATA, "SEED: /chosen/random-seed (256 bytes) missing", 0, 256); }
++    Status = DarwinFillRndrSeed ((UINT8 *)(UINTN)(TreeAddress + SeedOffset), 256);
++    if (EFI_ERROR (Status)) {
++      REFUSE (Status, (Status == EFI_UNSUPPORTED) ? "RNDR: CPU does not support RNDR" : "RNDR: hardware RNG failed", 0, 256);
++    }
++  }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }

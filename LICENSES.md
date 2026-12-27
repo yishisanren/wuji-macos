@@ -11,6 +11,8 @@
 | `framework/patches/GopFramebuffer` | 对 [GopFramebuffer](https://github.com/UniXNU/GopFramebuffer)（`f39d82b`）的改动 | BSD-2-Clause-Patent |
 | `framework/patches/AdrenoMetal` | 对 [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`bfb49d4`）的改动 | MIT（见 [`licenses/MIT.txt`](licenses/MIT.txt)） |
 | `framework/patches/uefi-wuji` | 对 [ixame/wuji](https://github.com/ixame/wuji) 的 `uefi-wuji` 分支（`acca9386f8ca6a9c3e485483a154439b5398ba30`）的 b0 内存布局改动（`0001-b0.patch` → `088f43e`），保留原有声明 | BSD-2-Clause（见上游根目录 `LICENSE` 及 [`licenses/BSD-2-Clause.txt`](licenses/BSD-2-Clause.txt)） |
+| `framework/auto-menu/` 的三个补丁 | 对 UniXNU、DarwinBoot 和 `uefi-wuji` 的开机菜单改动，用来编 `uefi/menu.fd` | 前两个 BSD-2-Clause-Patent，`uefi-wuji-auto-menu.patch` 为 BSD-2-Clause，跟随各自上游 |
+| `framework/auto-menu/shim.S` | 我写的，编出 `kernel/auto-daily.bin` | BSD-2-Clause-Patent |
 | `framework/patches/qcom_iris` | 对 QcomIris（OPPO Pad Mini 移植 `c009c93`）的改动 | GPL-2.0-only |
 | `userland/WujiTouch`、`OPDUnlock`、`WujiCamera` | 改自 [OPPO Pad Mini 的移植](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) | BSD-2-Clause-Patent |
 | `userland/OPDInputMethod` | `OPDRimeBridge.{h,mm}` 与 `LICENSE` 改自 [OPPO Pad Mini 的移植](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release)（`9658720`）；`t9.custom.yaml`、`lua/nine_preedit.lua`、`lua/nine_start.lua` 为基于 [iDvel/rime-ice](https://github.com/iDvel/rime-ice)（`1b6b7d8f02889df9a7fb17e6597bcb4b3835c8f9`，GPL-3.0-only）的 `t9` 方案与 `t9_preedit.lua` 编写的九宫格配置与 Lua 适配脚本 | `OPDRimeBridge` 与目录 `LICENSE` 为 BSD-2-Clause-Patent；随 `rime-ice` 词库与配置一起分发时遵循 GPL-3.0-only（[`licenses/GPL-3.0-only.txt`](licenses/GPL-3.0-only.txt)） |
@@ -26,6 +28,7 @@
 |---|---|---|
 | `a265cd9` 及之前的 137 个提交 | 来自 [ixame/wuji](https://github.com/ixame/wuji)（公开仓库，无根目录 `LICENSE`，保留原有声明与出处） | 见原仓库及各文件头 |
 | 我新加的文件 | 我写的，或移植自 UniXNU 各机型仓库、OPPO Pad Mini 的移植、Ath12kWifi、Linux，出处写在文件头或提交说明里 | 没有另外写的是 BSD-2-Clause-Patent |
+| `package/WujiUsbCold.h`（平板自己开机进 macOS 时给 USB 上电） | 步骤、次序、等待时间和 USB 2.0 PHY 初始化表来自联想拯救者 Y700 五代的移植 [juniorWee/y700-gen5-macos](https://github.com/juniorWee/y700-gen5-macos)（`13738e0a`）里 `src/UniXNU-baldur/package/BaldurUsb/` 的 `BaldurUsbCore.h` 和 `BaldurUsbRails.h`。那份代码又参考了 [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)、UniXNU-iceland（[zhangxucheng018](https://github.com/zhangxucheng018/UniXNU-iceland)、[mzakamin-hub](https://github.com/mzakamin-hub/UniXNU-iceland)）和 [tb322fc-unixnu-macos](https://github.com/5aaee9/tb322fc-unixnu-macos) | BSD-2-Clause-Patent，条款同 [LICENSE](LICENSE)。Copyright (c) 2026, the authors named in UPSTREAM and the authors of UniXNU-baldur |
 | `package/WujiWifi.c` | [UniXNU-pudding](https://github.com/daisukiKaffuChino/UniXNU-pudding) | GPL-2.0-only |
 | `package/WujiVideoDecode.c`、`WujiVideoMedia.c` | 我写的，用到 QcomIris | GPL-2.0-only |
 | `patches/xnu`、`patches/xnu-12377` | 我写的，或移植自上面各仓库 | XNU 是 APSL-2.0，补丁跟随它；补丁里新增的文件看各自文件头 |
