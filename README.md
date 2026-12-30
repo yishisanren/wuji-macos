@@ -62,10 +62,10 @@
 
 1. 备份安卓里的重要数据。
 2. 解锁平板的 Bootloader，在安卓里开启 USB 调试并允许这台电脑调试，取得 root 后给 `Shell` 授权。
-3. 从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载 `wuji-macos-bundle-0.3.1.tar` 和 `SHA256SUMS`，按[安装说明](install/README.md)核对 SHA-256 后解压。
+3. 从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载 `wuji-macos-bundle-0.4.0.tar` 和 `SHA256SUMS`，按[安装说明](install/README.md)核对 SHA-256 后解压。
 4. 把 [AGENTS.md](AGENTS.md) 交给你用的 AI 助手照着走，或者自己按 [安装说明](install/README.md) 跑 `install/1-check.py` 到 `install/5-boot.py` 五条命令。首次开机确认能登录后，回到安卓，按安装说明的「三、切换到日常启动」再跑第 4、5 步，两条命令都不加 `--first`。
 
-已经装好 0.2.0 或 0.3.0、这次只升级的，直接看[从 0.2.0 或 0.3.0 升级](install/README.md#四从-020-或-030-升级)，不用从第 1 步重来。升级不会清空 macOS 里的数据。
+已经装好 0.2.0、0.3.0 或 0.3.1、这次只升级的，直接看[从 0.2.0、0.3.0 或 0.3.1 升级](install/README.md#四从旧版升级)，不用从第 1 步重来。升级不会清空 macOS 里的数据。
 
 第一次安装时，脚本或 AI 助手会问你想给 macOS 留多少空间。数据盘有 64、96、128、256 GiB 四种大小。你会看到这台平板能装下哪几种，每种装完后安卓还剩多少空间。建好后不能直接改大小，想好再选。已有的数据盘沿用原来的大小。
 
@@ -78,7 +78,7 @@ macOS 的系统文件由脚本从苹果官网下载，硬件固件从你自己�
 | 功能 | 情况 |
 |---|---|
 | 屏幕 | 系统设置里能选 60、120、144、165 Hz 和分辨率，重启后保留。我平时用 165 Hz、1280×800。按电源键熄屏、亮屏，双击亮屏。支持自动亮度 |
-| 图形 | 桌面和 Metal 软件走图形芯片，自动调频，最高 1050 MHz |
+| 图形 | 桌面和 Metal 应用使用 Adreno 840。驱动基于 [yzddmr6/TurnipMetal v1.1.0](https://github.com/yzddmr6/TurnipMetal/tree/v1.1.0) |
 | 触摸 | 单指、双指滚动、长按右键、捏合、多指手势 |
 | 屏幕键盘 | 26 键开箱可用：点输入框弹出、离开收起、按键有震动、左下角有 FN 键，锁屏界面也能用。装完独立的九宫格数据包（`install/nine-install.sh`）后支持中文九宫格 |
 | 旋转 | 拿在手里按方向自动转，有过渡画面，转完后窗口按比例重排（从「系统设置」里手动改方向时，窗口会变矮） |
@@ -102,8 +102,8 @@ macOS 的系统文件由脚本从苹果官网下载，硬件固件从你自己�
 ### 使用限制和已知问题
 
 - **固件提取和导入**：第 1 步会检查平板上有没有视频、传感器和移动网络固件，第 3 步从你的平板提取。视频硬件解码、自动旋转和自动亮度第一次进 macOS 时就该能用；移动网络要在 macOS 里运行一次导入脚本再重启。平板上缺传感器固件时，自动旋转、自动亮度和手动睡眠用不了。这三组固件从平板上取出来这一步，我在自己的平板上跑过，取到的内容和平板上的一致；导入移动网络固件、从旧版升级和全新安装还没在平板上走过。
-- **整机睡眠默认关闭**：试过睡 10 秒到 40 分钟，能睡能醒，没试过整夜。想开的话要先关掉隔空投送，做法见[整机睡眠说明](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/docs/SLEEP.md)。只熄屏、不睡眠时，耗电约比安卓熄屏多一倍。
-- **隔空投送和连续互通**：隔空投送默认开着，能互相看见，但传文件很慢且常中断；接力、跨设备剪贴板、iMessage 和 FaceTime 用不了，因为苹果的服务器不接受这台平板注册。
+- 新内核配上新显卡驱动后，我只试过用 `sysctl` 命令让平板睡眠 10 秒，平板能正常唤醒。启动参数设为 `wuji-sleep=2` 时，唤醒后桌面显示正常。只熄屏、不睡眠时，耗电约比安卓熄屏多一倍。设置方法见[整机睡眠说明](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/docs/SLEEP.md)。
+- **隔空投送和连续互通**：为支持整机睡眠，这版默认关闭隔空投送。接力、跨设备剪贴板、iMessage 和 FaceTime 用不了，因为苹果的服务器不接受这台平板注册。
 - **指纹**：用不了。
 - **没插线开机后的 USB**：没插线开机，从开机菜单进了 macOS，之后再接 USB 设备都用不了：U 盘没反应；接显示器有画面，但接在显示器上的键盘、鼠标和有线网用不了；接电脑线只充电，电脑认不到平板。要用 USB，先插上电脑线，从苹果菜单点一次「重新启动」，再进 macOS。我只用电脑线试过，这样重启后电脑能认到平板。
 - **登录后自动打开应用**：登录后会自动打开最近用过的应用，不看系统里的开关。想关掉，见[安装说明](install/README.md#登录后自动打开应用)。
@@ -115,8 +115,9 @@ macOS 的系统文件由脚本从苹果官网下载，硬件固件从你自己�
 
 ### 还没试过
 
+- 按电源键休眠、熄屏后自动睡眠、长时间睡眠和整夜待机，我在这版上都还没试过。
 - **安装**：照安装说明从头到尾新装一遍。联想原装系统把固件放在哪个目录，也没核过。视频、传感器和移动网络这三组固件从平板上取出来这一步，我在自己的平板上跑过，取到的内容和平板上的一致；第 1、3 步的其他部分最后一次改动后没在平板上跑过，只在电脑上用我这台平板的固件模拟过；导入移动网络固件和全新安装还没在平板上走过。
-- **升级**：从 0.2.0 或 0.3.0 升级。动手前先备份 macOS 里的重要文件。
+- **升级**：从 0.2.0、0.3.0 或 0.3.1 升级。动手前先备份 macOS 里的重要文件。
 - **从 0.3.0 的开机菜单进 macOS**：用公开的发布包做出来的菜单，我只试过进 Android。
 - **关机后再开机**：我平时用的版本试过一次，从安卓关机，不插线开机，能从菜单进 macOS。它的菜单程序和 0.3.0 的不同，0.3.0 的菜单没这样试过。
 - **更新安卓**：真的更新一次安卓，再重做开机菜单。只试过刷回原厂启动分区（boot）后照步骤重做。
@@ -130,7 +131,7 @@ macOS 的系统文件由脚本从苹果官网下载，硬件固件从你自己�
 
 启动镜像里有苹果的系统组件、联想和高通的固件、从你这台平板序列号算出来的密钥，以及这台平板存储芯片上的物理块表。这些内容不能公开，启动镜像也不能换到别的平板上用，否则会写坏数据。所以发布包只放能公开的部分，剩下的由安装脚本在你的电脑上从苹果官网和你的平板补齐。
 
-发布包里哪些文件能自己重编、怎么重编，见 [framework/README.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/framework/README.md)。
+发布包里哪些文件能自己重编、怎么重编，见 [framework/README.md](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/framework/README.md)。
 
 ## 源码仓库目录（安装时可以跳过）
 
@@ -138,12 +139,12 @@ macOS 的系统文件由脚本从苹果官网下载，硬件固件从你自己�
 |---|---|
 | `install/` | 三平台装机脚本（`1-check.py` 到 `5-boot.py`、`owner-guard.py`、`boot-backup.py`、`dualboot-rebuild.py`、`logs.py`、`uninstall.py`）、九宫格数据安装脚本与[安装说明](install/README.md) |
 | `config/` | 发布包配置模板、公开板级配置和固件校验清单 |
-| `framework/` | 对 UniXNU、图形驱动、GopFramebuffer、UEFI、qcom_iris 的补丁，以及[取源码与复现说明](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/framework/README.md) |
+| `framework/` | 对 UniXNU、图形驱动、GopFramebuffer、UEFI、qcom_iris 的补丁，以及[取源码与复现说明](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/framework/README.md) |
 | `userland/` | 在 macOS 里跑的小程序源码：触摸和屏幕键盘、九宫格桥接、旋转、自动亮度、移动网络、内屏色彩、前置摄像头、数字密码锁屏 |
 | `scripts/` | 镜像处理、下载解密、块表与开发辅助脚本 |
-| `docs/` | [版本表](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/docs/VERSIONING.md)、[小程序说明](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/docs/USERLAND.md)、[整机睡眠说明](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/docs/SLEEP.md) |
+| `docs/` | [版本表](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/docs/VERSIONING.md)、[小程序说明](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/docs/USERLAND.md)、[整机睡眠说明](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/docs/SLEEP.md) |
 
-驱动、XNU 补丁、设备树和构建配置在驱动仓库 [yishisanren/wuji](https://github.com/yishisanren/wuji)（由 [ixame/wuji](https://github.com/ixame/wuji) 复刻而来）。更新内容见 [CHANGELOG.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/CHANGELOG.md)。
+驱动、XNU 补丁、设备树和构建配置在驱动仓库 [yishisanren/wuji](https://github.com/yishisanren/wuji)（由 [ixame/wuji](https://github.com/ixame/wuji) 复刻而来）。更新内容见 [CHANGELOG.md](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/CHANGELOG.md)。
 
 `userland/diag/jobs/org.unixnu.wsh.plist` 会在 USB 串口上开一个 root 终端，任何接上数据线的电脑都能进。它是调试用的，发布包里已经剔除，不要装进日常系统。
 

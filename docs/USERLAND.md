@@ -25,7 +25,7 @@
 
 | 程序 | 源码 | 怎么得到 |
 |---|---|---|
-| `NativeAdrenoMetal.bundle` | `UniXNU-adreno/drivers/AdrenoMetal` | 在 Mac 上单独编，见[安装说明](../install/README.md)的「从源码自编与制品可复现范围」 |
+| `NativeAdrenoMetal.bundle`、`TurnipMetal.bundle` | yzddmr6/TurnipMetal v1.1.0 和 Adreno 840 适配补丁 | 两个插件要放在同一目录，见[编译说明](../framework/README.md#adreno-840) |
 | `unixnu-wpa_supplicant` | UniXNU/Ath12kWifi | 用驱动仓库的 `scripts/build-wifi-userspace.py` 编，见[安装说明](../install/README.md)的「从源码自编与制品可复现范围」 |
 | `Shader Cache.app`、`unixnu-absentd`、`unixnu-session-restorer`、`apfs_boot_util` | `UniXNU` 和 `AdrenoMetal` | 构建时会一起编出来 |
 | `BlueTool`、`QcaBTType0.dylib` | UniXNU/QcaBluetooth | 用驱动仓库的 `scripts/build-bluetooth-userspace.py` 编，也在同一节，下一行的 `bluetoothd` 由它一起生成 |

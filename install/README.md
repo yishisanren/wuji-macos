@@ -39,17 +39,17 @@
 
 ### 3. 下载发布包
 
-从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载同一版本的 `wuji-macos-bundle-0.3.1.tar` 和 `SHA256SUMS`，在下载目录核对 SHA-256：
+从 [Releases](https://github.com/yishisanren/wuji-macos/releases) 下载同一版本的 `wuji-macos-bundle-0.4.0.tar` 和 `SHA256SUMS`，在下载目录核对 SHA-256：
 
 | 系统 | 计算 SHA-256 |
 |---|---|
-| Windows PowerShell | `Get-FileHash .\wuji-macos-bundle-0.3.1.tar -Algorithm SHA256` |
-| macOS | `shasum -a 256 wuji-macos-bundle-0.3.1.tar` |
-| Linux | `sha256sum wuji-macos-bundle-0.3.1.tar` |
+| Windows PowerShell | `Get-FileHash .\wuji-macos-bundle-0.4.0.tar -Algorithm SHA256` |
+| macOS | `shasum -a 256 wuji-macos-bundle-0.4.0.tar` |
+| Linux | `sha256sum wuji-macos-bundle-0.4.0.tar` |
 
-与 `SHA256SUMS` 中同名文件那行的 64 位摘要逐位核对（忽略大小写），不同就停下。确认一致后，新建空目录 `REL`，运行 `tar -xf wuji-macos-bundle-0.3.1.tar -C REL`，再打开 `REL/install/README.md` 继续。
+与 `SHA256SUMS` 中同名文件那行的 64 位摘要逐位核对（忽略大小写），不同就停下。确认一致后，新建空目录 `REL`，运行 `tar -xf wuji-macos-bundle-0.4.0.tar -C REL`，再打开 `REL/install/README.md` 继续。
 
-`REL` 是解压后的发布包目录。首次安装时，新建一个空目录作为 `WORK`。续装或从 0.2.0、0.3.0 升级时，沿用原来的 `WORK`。下面命令里的 `REL`、`WORK` 都换成你自己的完整路径。
+`REL` 是解压后的发布包目录。首次安装时，新建一个空目录作为 `WORK`。续装或从 0.2.0、0.3.0 或 0.3.1 升级时，沿用原来的 `WORK`。下面命令里的 `REL`、`WORK` 都换成你自己的完整路径。
 
 - `REL` 和 `WORK` 放在简单路径下，**不能含英文逗号**，也不要含 `$` 等会被命令行展开的特殊字符；路径含空格时把完整参数用引号括起来。
 - **`WORK` 要长期保留**，以后开机和卸载都要用到；不要把 `WORK` 里的文件传到网上。提 issue 要附日志时，只传 `WORK/logs/` 里的日志。报错全文和日志贴出去之前，都先遮掉用户名、个人目录、设备号、序列号、网络名和内网地址。
@@ -74,7 +74,7 @@ python3 REL/install/1-check.py --release REL --work WORK
 
 输入容量数字按回车，或输入 `q` 退出。**建好后不能直接改大小。** 照脚本打印的下一条命令走，容量会自动带上；如果漏了 `--data-gib`，第 3 步会在终端里再问一次（非交互终端会报 `DATA_TIER` 停下），不会悄悄换大小。只想看可选容量可在末尾加 `--list-data-sizes`；已选好可用 `--data-gib N` 指定，第 1 到第 4 步保持同一个值。续装沿用原 `WORK`。
 
-已经装好、这次只从 0.2.0 或 0.3.0 升级的，直接做[第四节](#四从-020-或-030-升级)，不用从第 1 步重来。
+已经装好、这次只从 0.2.0、0.3.0 或 0.3.1 升级的，直接做[第四节](#四从旧版升级)，不用从第 1 步重来。
 
 ### 第 2 步：下载并合成 macOS 系统盘
 
@@ -175,9 +175,9 @@ plutil -replace Enabled -bool true ~/"Library/Application Support/UniXNU/session
 
 <a id="四从-020-升级"></a>
 
-## 四、从 0.2.0 或 0.3.0 升级
+## 四、从旧版升级
 
-原来的磁盘已装好、安卓版本和槽位没变，就沿用原 `WORK`，不用重装，也不会清空 macOS 里的数据。从 0.2.0 和 0.3.0 升级的步骤相同。这套步骤我还没在真机上走过，动手前先备份 macOS 里的重要文件。下载并校验解压 0.3.1 发布包（下面记作 `新REL`）。
+原来的磁盘已装好、安卓版本和槽位没变，就沿用原 `WORK`，不用重装，也不会清空 macOS 里的数据。从 0.2.0、0.3.0 和 0.3.1 升级的步骤相同。这套步骤我还没在真机上走过，动手前先备份 macOS 里的重要文件。下载并校验解压 0.4.0 发布包（下面记作 `新REL`）。
 
 **已经进过 macOS 桌面的**，用新包依次重跑第 3、4、5 步，都不加 `--first`。第 3 步会重新提取三组固件，生成或更新 `原WORK/tablet/modem-firmware.tgz`；原磁盘完整时会显示「磁盘已完成，未写盘」：
 
@@ -201,8 +201,8 @@ python3 新REL/install/5-boot.py --release 新REL --work 原WORK
 
 **还没进过 macOS 的**，第 4、5 步都加上 `--first`，第 3 步不加。首次启动也会在内核启动约 10 分钟后自动重启，先按首次开机那节确认登录，别处理文件。首次进桌面后回到安卓，再按「三、切换到日常启动」做一遍不带 `--first` 的第 4、5 步。要装开机菜单的，回安卓后从菜单第 1 步开始。
 
-- 所有步骤都用同一份 0.3.1 发布包里的脚本和目录。`5-boot.py` 和 `owner-guard.py` 会检查脚本是否混用（混用报 `RELEASE_MIXED`）；`dualboot-rebuild.py` 遇到不支持菜单的旧包会先报 `DUALBOOT_UNSUPPORTED`。其他步骤未必能发现混用，不要等报错才换脚本。
-- 0.2.0 的旧启动镜像不核对归属标记，升级后不要再用。从 0.3.0 升级的，也请改用这次新生成的镜像。
+- 所有步骤都用同一份 0.4.0 发布包里的脚本和目录。`5-boot.py` 和 `owner-guard.py` 会检查脚本是否混用（混用报 `RELEASE_MIXED`）；`dualboot-rebuild.py` 遇到不支持菜单的旧包会先报 `DUALBOOT_UNSUPPORTED`。其他步骤未必能发现混用，不要等报错才换脚本。
+- 0.2.0 的旧启动镜像不核对归属标记，升级后不要再用。从 0.3.0 或 0.3.1 升级的，也请改用这次新生成的镜像。
 
 ## 五、开机菜单
 
@@ -459,7 +459,7 @@ python3 REL/install/logs.py --release REL --work WORK
   - `OWNER_DIR`：安卓保护和常驻菜单只支持默认目录 `/data/unixnu`，其他目录继续用 `5-boot.py`（有标记时仍可生成临时包）。
   - `BOOT_MENU`、`BOOT_FORMAT`、`BOOT_UNKNOWN`：核对启动分区（boot）时发现仍有菜单、头部异常或读取不完整。先停止操作、别试刷。只恢复确认装过本工具常驻菜单的槽，它是当前槽时，按[恢复原厂启动分区（boot）](#恢复原厂启动分区boot)恢复后再试；认不出，或者不是当前槽，就停下。
   - `BOOT_CHANGED`：核对启动分区（boot）期间内容有变化。确认卸载或移除保护时，脚本还会再核对一次；若报 `BOOT_CHANGED` 或提示核对后分区有变化，这次不会继续删除磁盘文件，安卓保护可能已经移走，归属标记也可能已清除。留在安卓，保留原工作目录，查清槽位和保护状态前不要从旧菜单启动。
-  - `RELEASE_MIXED` / `DUALBOOT_UNSUPPORTED`：脚本和 `--release` 版本不匹配，统一改用 0.3.1 发布包里的脚本和目录。
+  - `RELEASE_MIXED` / `DUALBOOT_UNSUPPORTED`：脚本和 `--release` 版本不匹配，统一改用 0.4.0 发布包里的脚本和目录。
   - `DEVICE_LAYOUT`：设备布局与菜单不符（菜单只支持 16 GB 内存），继续用 `5-boot.py` 启动。
   - `IMAGE_INVALID`：日常启动镜像还没生成，或已经过期。重跑第 4 步。
   - `CLOCK_MISSING`：日常启动镜像里只缺对时信息。`WORK` 里已有对时记录的，重跑第 4 步；没有记录的，先用 `5-boot.py` 启动一次 macOS，回安卓后再重跑第 4 步。
@@ -499,6 +499,6 @@ python3 REL/install/uninstall.py --release REL --work WORK --yes
 
 普通装机用不到这一节。
 
-- 上游源码、补丁和重编方法：[framework/README.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/framework/README.md)
+- 上游源码、补丁和重编方法：[framework/README.md](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/framework/README.md)
 - 驱动、XNU 补丁和内核编译脚本 `scripts/build-wuji-base.sh`：驱动仓库 [yishisanren/wuji](https://github.com/yishisanren/wuji)
-- 小程序源码和编译说明：[docs/USERLAND.md](https://github.com/yishisanren/wuji-macos/blob/v0.3.1/docs/USERLAND.md)
+- 小程序源码和编译说明：[docs/USERLAND.md](https://github.com/yishisanren/wuji-macos/blob/v0.4.0/docs/USERLAND.md)

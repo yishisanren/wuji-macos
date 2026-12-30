@@ -1,0 +1,2950 @@
+diff --git a/SurfacePixels.h b/SurfacePixels.h
+index bdc2fa8..4f7a425 100644
+--- a/SurfacePixels.h
++++ b/SurfacePixels.h
+@@ -11,11 +11,7 @@
+  *
+  * UBWC: a byte of flags for each block of 16 x 4 pixels, then the pixels in tiles, as Mesa lays them out (fdl6_layout_image,
+  * DRM_FORMAT_MOD_QCOM_COMPRESSED) and the display controller reads them (Linux dpu_formats.c). The pixels are R, G, B, A in this order,
+- * whatever the surface's format says: the display reads no other (mdp_format.c, ABGR8888 and ARGB8888).
+- *
+- * They have ten bits a colour and two of alpha, in '&BGA' too, whose room is the same (mdp_format.c, ABGR2101010). Only the compositor has
+- * compressed surfaces, and they are its opaque frames: blended in eight bits a translucent gradient falls into bands, which the display's
+- * dither, after it, cannot take back. */
++ * whatever the surface's format says: the display reads no other (mdp_format.c, ABGR8888 and ARGB8888). */
+ /* IOSurfaceGetCompressionTypeOfPlane, IOSurface::getCompressionTypeOfPlane, as Core Animation sets them (CA::SurfaceUtil::
+  * create_htpc_plane_dict, create_agx_plane_dict, create_universal_plane_dict). WindowServer's frames are Agx where MobileGestalt knows no
+  * universal compression, as here: 3392 x 2400 in rows of 13568 bytes, 4 bytes an element. */
+diff --git a/backend/NativeAdrenoABI.h b/backend/NativeAdrenoABI.h
+new file mode 100644
+index 0000000..fb2f8a1
+--- /dev/null
++++ b/backend/NativeAdrenoABI.h
+@@ -0,0 +1,260 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_ABI_H
++#define NATIVE_ADRENO_ABI_H
++#include <stdint.h>
++
++/* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
++ * NOT the Metal, IOKit or Turnip ABI and it does not describe an ioctl. The
++ * IOKit service will copy exactly these fixed-size records across its external
++ * methods. All fields are little endian; both participants are ARM64. Every
++ * array is inside one fixed record so a caller cannot pass a length that
++ * disagrees with the storage. Unknown versions, methods and flags are refused
++ * rather than ignored. */
++enum {
++    NativeAdrenoAbiVersion = 2,
++    NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
++    NativeAdrenoMethodQuery = 1,
++    NativeAdrenoMethodBoAlloc = 2,
++    NativeAdrenoMethodBoMap = 3,
++    NativeAdrenoMethodBoFree = 4,
++    NativeAdrenoMethodSubmit = 5,
++    NativeAdrenoMethodWaitFence = 6,
++    NativeAdrenoMethodGetTimestamp = 7,
++    NativeAdrenoMethodGetStatus = 8,
++    NativeAdrenoMethodSetMetadata = 9,
++    NativeAdrenoMethodGetMetadata = 10,
++    NativeAdrenoMethodCreateQueue = 11,
++    NativeAdrenoMethodCloseQueue = 12,
++    NativeAdrenoMethodBoCpuMap = 13,
++    NativeAdrenoMethodBoCpuUnmap = 14,
++    NativeAdrenoMethodGetDeviceInfo = 15,
++    NativeAdrenoMethodBoImport = 16,
++    NativeAdrenoMethodSetPriority = 17,
++    NativeAdrenoMethodNote = 18,
++    NativeAdrenoMethodSubmitManifest = 19,
++    NativeAdrenoMethodGetSurfaceGen = 20,
++    NativeAdrenoAbiMaxManifestAccesses = 40,
++    NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
++    NativeAdrenoAbiMetadataBytes = 64
++};
++struct NativeAdrenoAbiParams {
++    uint32_t abi_version;
++    uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
++    uint32_t output_bits;         /* physical address bits */
++    uint32_t flags;               /* NativeAdrenoParamsHostImport or zero */
++    uint64_t max_bo_bytes;
++};
++enum {
++    NativeAdrenoParamsHostImport = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
++    NativeAdrenoParamsOwnedCoherent = 2, /* BOs are cacheable for the CPU and mapped write-back inner-shareable for the GPU (IO coherence): map them with the default cache mode, not write-combined */
++    NativeAdrenoParamsMemoryPressure = 4,  /* now: the system could not give the last user BO its memory; give cached BOs back */
++    NativeAdrenoParamsSubmitManifest = 8,  /* Method 19 (NativeAdrenoAbiSubmitManifest) accepted for OBS-3 / OPT-A1 */
++    NativeAdrenoParamsSubmitManifestSeed = 16, /* Method 19 carries 24 B cpu_tag entries (P0-B1) + Method 20 GetSurfaceGen (3D-4) */
++    NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
++    NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
++    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
++};
++enum {
++    NativeAdrenoMapFlagRequireUncached = 1     /* BoMap reserved flag: require imported RW non-coherent (wb=0, sh=2) BO to have ownerUncached()==true, else kIOReturnUnsupported */
++};
++struct NativeAdrenoAbiBoAlloc {
++    uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
++    uint32_t align_log2;          /* 12..24 */
++    uint32_t contiguous;          /* 1 requires one raw physical span */
++};
++struct NativeAdrenoAbiBoAllocReply {
++    uint64_t handle;              /* opaque to userspace, nonzero */
++};
++/* Pins [address, address + bytes) of the CALLING task and makes it a BO (reply: NativeAdrenoAbiBoAllocReply). The pages stay wired
++ * until BoFree; they keep the caller's own CPU mapping and cache mode, so the caller cleans its caches before GPU use and invalidates
++ * them after GPU writes (the GPU maps them non-cacheable). An imported BO has no CPU-map token. */
++struct NativeAdrenoAbiBoImport {
++    uint64_t address;             /* 4KiB aligned */
++    uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
++};
++struct NativeAdrenoAbiBoMap {
++    uint64_t handle;
++    uint64_t iova;                /* 4KiB aligned, inside the mounted aperture */
++    uint32_t permissions;         /* bit0 read, bit1 write; read required */
++    uint32_t writeback;           /* 0 normal non-coherent, 1 WB/WA */
++    uint32_t shareability;        /* 2 outer, 3 inner */
++    uint32_t reserved;            /* zero */
++};
++struct NativeAdrenoAbiBoMapReply {
++    uint64_t iova;
++};
++struct NativeAdrenoAbiBoFree {
++    uint64_t handle;
++};
++struct NativeAdrenoAbiSubmitBuffer {
++    uint64_t handle;
++    uint64_t iova;
++    uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4 */
++};
++struct NativeAdrenoAbiSubmit {
++    uint32_t buffer_count;        /* 1..NativeAdrenoAbiMaxBuffers */
++    uint32_t reserved;            /* zero */
++    uint64_t queue;               /* open queue; 0 is created by open() */
++    uint64_t wait_fence;          /* zero or an earlier fence of this client */
++    uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
++    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
++};
++struct NativeAdrenoAbiMetadata {
++    uint64_t handle;              /* object identity */
++    uint32_t bytes;               /* set: length; get: requested capacity */
++    uint32_t reserved;            /* zero */
++    char text[NativeAdrenoAbiMetadataBytes]; /* raw bytes, not NUL terminated */
++};
++struct NativeAdrenoAbiSubmitReply {
++    uint64_t fence;               /* nonzero CP timestamp value */
++};
++struct NativeAdrenoAbiWaitFence {
++    uint64_t fence;
++    uint64_t timeout_ns;          /* 0 polls once */
++};
++struct NativeAdrenoAbiTimestamp {
++    uint64_t ticks;               /* GPU always-on counter value */
++};
++struct NativeAdrenoAbiBoCpuMap {
++    uint64_t handle;
++};
++struct NativeAdrenoAbiBoCpuMapReply {
++    uint32_t token;               /* clientMemoryForType selector */
++    uint32_t reserved;            /* zero */
++    uint64_t bytes;               /* bytes the mapping covers */
++};
++struct NativeAdrenoAbiBoCpuUnmap {
++    uint64_t handle;
++    uint32_t token;               /* exactly the token returned by map */
++    uint32_t reserved;            /* zero */
++};
++/* The GPU priorities the process's Metal queues asked for, in Metal's numbering (MTLGPUPriority: 0 high, 1 normal, 2 low, 3 disabled,
++ * 4 normal-high, 5 real-time; the strongest of its queues): foreground while the process renders visible UI, background otherwise (its
++ * GPU role, task_get_gpu_role). A new connection has normal and disabled, a new Metal queue's values. */
++struct NativeAdrenoAbiPriority {
++    uint32_t foreground;          /* 0..5, 3 refused */
++    uint32_t background;          /* 0..5 */
++};
++/* A note a process leaves in the kernel's log (the board's export writes it as a row of kernel.rings.txt), for what only the process knows
++ * and has no file of its own to put it in (a sandboxed extension): its slow render passes and the pipelines it made or was refused.
++ * kind 1 pass, 2 pipeline; the words are the kind's record (NativeAdrenoNotePass, NativeAdrenoNotePipeline in the frontend). */
++enum { NativeAdrenoNoteWords = 30, NativeAdrenoNotePass = 1, NativeAdrenoNotePipeline = 2 };
++struct NativeAdrenoAbiNote {
++    uint32_t kind;
++    uint32_t count;               /* words used, <= NativeAdrenoNoteWords */
++    uint32_t words[NativeAdrenoNoteWords];
++};
++struct NativeAdrenoAbiQueue {
++    uint64_t queue;               /* zero for create, an open id for close */
++};
++struct NativeAdrenoAbiQueueReply {
++    uint64_t queue;               /* nonzero id of the created queue */
++};
++struct NativeAdrenoAbiStatus {
++    uint64_t faults;              /* monotonic; change means context lost */
++    uint64_t suspends;            /* monotonic suspend/reset count */
++};
++/* Fixed facts of the mounted GPU that the Vulkan driver needs and cannot derive: all come from the board code, which takes
++ * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
++enum {
++    NativeAdrenoDeviceClientIova = 1,     /* flags: the client chooses BO addresses (BoMap iova) */
++    NativeAdrenoDeviceCachedCoherent = 2  /* flags: unused until IO-coherent BO memory exists */
++};
++struct NativeAdrenoAbiDeviceInfo {
++    uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */
++    uint32_t gmem_bytes;
++    uint64_t gmem_base;           /* UCHE GMEM window start (GPU address) */
++    uint64_t uche_trap_base;
++    uint64_t va_start;            /* first GPU address the client may map */
++    uint64_t va_size;
++    uint32_t highest_bank_bit;
++    uint32_t ubwc_swizzle;        /* bit0 level 1, bit1 level 2, bit2 level 3 */
++    uint32_t macrotile_mode;      /* 0 four channel, 1 eight channel */
++    uint32_t ubwc_version;        /* encoder version, 4 for UBWC 4.0 */
++    uint32_t flags;
++    uint32_t reserved;            /* zero */
++};
++enum {
++    NativeAdrenoManifestFlagHasManifest   = 1u << 0,
++    NativeAdrenoManifestFlagComplete      = 1u << 1,
++    NativeAdrenoManifestFlagHasCpuTags    = 1u << 2,
++    NativeAdrenoManifestFlagKnownMask     = 0x0000ff07u,
++    NativeAdrenoManifestReasonShift       = 8,
++    NativeAdrenoManifestReasonMask        = 0xffu,
++    NativeAdrenoAccessFlagRead            = 1u << 30,
++    NativeAdrenoAccessFlagWrite           = 1u << 31,
++    NativeAdrenoAccessPageCountMask       = 0x3fffffffu
++};
++struct NativeAdrenoAbiSubmitAccessLegacy {
++    uint64_t handle;          /* client BO handle from BoImport / BoAlloc */
++    uint32_t offset_pages;    /* 4 KiB page offset into BO */
++    uint32_t pages_and_flags; /* bits [29:0] page_count (>0), bit 30 READ, bit 31 WRITE */
++};
++struct NativeAdrenoAbiSubmitAccess {
++    uint64_t handle;          /* client BO handle from BoImport / BoAlloc */
++    uint32_t offset_pages;    /* 4 KiB page offset into BO */
++    uint32_t pages_and_flags; /* bits [29:0] page_count (>0), bit 30 READ, bit 31 WRITE */
++    uint64_t cpu_tag;         /* M4.8 P0-B1: 0 = untracked/no-skip; bit63=1 | ((cpu_gen & 0x7fffffff)<<32) | seed */
++};
++struct NativeAdrenoAbiSubmitManifest {
++    struct NativeAdrenoAbiSubmit       base;            /* 3,104 B (exact prefix) */
++    uint32_t                           manifest_flags;  /* bit0 HAS, bit1 COMPLETE, bit2 HAS_CPU_TAGS, bits[15:8] reasons */
++    uint32_t                           access_count;    /* 0..NativeAdrenoAbiMaxManifestAccesses */
++    uint64_t                           manifest_seq;    /* monotonic per-client sequence */
++    struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses]; /* 40 * 24 = 960 B */
++};
++struct NativeAdrenoAbiSurfaceGenQuery {
++    uint64_t handle;          /* client BO handle from BoImport */
++};
++struct NativeAdrenoAbiSurfaceGenReply {
++    uint64_t gen;             /* ((uint64_t)overflow_gen << 32) | entry_gen; 0 if untracked/unmapped */
++};
++/* M4.9 R2-1: Single 64-byte cache-line record at offset 0 of the global 4 KiB RO status page. */
++enum {
++    NativeAdrenoStatusPageType   = 0x53544154u, /* 'STAT' for IOConnectMapMemory64 */
++    NativeAdrenoStatusPageMagic  = 0x41445253u, /* 'ADRS' */
++    NativeAdrenoStatusPageVer    = 1u,
++    NativeAdrenoStatusIrqRetire  = 1u << 0,     /* GPU fence IRQ retirement active & !poisoned */
++    NativeAdrenoStatusPoisoned   = 1u << 1,     /* submit poisoned or preempt_dead */
++    NativeAdrenoStatusPreemption = 1u << 2      /* dual-ring preemption enabled */
++};
++struct NativeAdrenoSharedStatus {
++    uint32_t magic;           /* +0x00: NativeAdrenoStatusPageMagic */
++    uint32_t version;         /* +0x04: NativeAdrenoStatusPageVer */
++    uint32_t seq;             /* +0x08: seqlock (even=stable, odd=updating) */
++    uint32_t flags;           /* +0x0C: NativeAdrenoStatus* bits */
++    uint32_t submitted;       /* +0x10: latest issued fence */
++    uint32_t global_retired;  /* +0x14: max fence with ZERO active jobs <= global_retired */
++    uint32_t ring_retired[2]; /* +0x18: per-ring max fence with ZERO active jobs on ring r */
++    uint32_t fault_epoch;     /* +0x20: increments on ANY global OR per-VM fault */
++    uint32_t suspends;        /* +0x24: mirrors NativeAdrenoStatus::suspends() (low 32b) */
++    uint32_t recovery_epoch;  /* +0x28: mirrors NativeAdrenoSubmit::recovery_epoch_ */
++    uint32_t reserved[5];     /* +0x2C..0x3F: pad to 64 B */
++};
++#if defined(__cplusplus)
++static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
++static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
++static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
++static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
++static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
++static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 24, "ABI manifest access layout");
++static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080, "ABI submit manifest layout");
++static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8, "ABI surface gen query layout");
++static_assert(sizeof(NativeAdrenoAbiSurfaceGenReply) == 8, "ABI surface gen reply layout");
++static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
++static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
++static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
++static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
++static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");
++static_assert(sizeof(NativeAdrenoAbiQueue) == 8, "ABI queue layout");
++static_assert(sizeof(NativeAdrenoAbiQueueReply) == 8, "ABI queue reply layout");
++static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
++static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
++static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
++static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
++static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) == 16, "ABI legacy manifest access layout");
++static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) * NativeAdrenoAbiMaxManifestLegacyAccesses ==
++              sizeof(NativeAdrenoAbiSubmitAccess) * NativeAdrenoAbiMaxManifestAccesses, "manifest payload parity");
++static_assert(sizeof(NativeAdrenoSharedStatus) == 64, "ABI shared status line layout");
++#endif
++#endif
+diff --git a/backend/adreno.h b/backend/adreno.h
+index acfd4c6..5ae1136 100644
+--- a/backend/adreno.h
++++ b/backend/adreno.h
+@@ -234,7 +234,17 @@ struct SurfaceUse { VkDeviceMemory surface; bool written; };
+ // command buffers the work is done as soon as its waits are.
+ uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
+                 std::span<const EventPoint> signals);
+-
++#ifdef WUJI_4147
++uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
++                std::span<const EventPoint> signals, std::span<const uint64_t> rawWrites);
++#endif
++
++#ifdef WUJI_4147
++enum class IssueStatus : uint8_t { Pending, Issued, Failed, Unknown };
++uint64_t queueHandle(const Queue *);
++IssueStatus issuedRange(uint64_t handle, uint64_t first, uint64_t last, bool wait);
++uint64_t lastAccepted(const Queue *);
++#endif
+ uint64_t completed(const Queue *);                     // read from memory, no system call
+ uint64_t newestFault(const Queue *);                   // the newest value whose work hung or faulted
+ bool wait(Device *, const Queue *, uint64_t value, uint64_t deadline);  // mach_absolute_time; false when it passes or the GPU is lost
+diff --git a/backend/commands.cc b/backend/commands.cc
+index a001061..a6ec99c 100644
+--- a/backend/commands.cc
++++ b/backend/commands.cc
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // What the CPU writes of the commands of shader::Commands.
++#include <algorithm>
+ #include "device.h"
+ 
+ namespace adreno {
+diff --git a/backend/kernel.cc b/backend/kernel.cc
+index 1cd4ec1..e347e8c 100644
+--- a/backend/kernel.cc
++++ b/backend/kernel.cc
+@@ -2,6 +2,9 @@
+ #include "kernel.h"
+ #include "../shader_abi.h"
+ 
++#ifdef WUJI_4147
++#include "wuji.inc"
++#else
+ namespace kernel {
+ 
+ static io_connect_t connection;
+@@ -27,3 +30,4 @@ kern_return_t call(GpuMethod method, const void *in, size_t inBytes, void *out,
+ }
+ 
+ }  // namespace kernel
++#endif
+diff --git a/backend/kernel.h b/backend/kernel.h
+index 44e5788..73b3267 100644
+--- a/backend/kernel.h
++++ b/backend/kernel.h
+@@ -6,6 +6,12 @@
+ 
+ namespace kernel {
+ 
++#ifdef WUJI_4147
++enum class IssueStatus : uint8_t { Pending, Issued, Failed, Unknown };
++IssueStatus issued_range(uint64_t handle, uint64_t first, uint64_t last, bool wait);
++kern_return_t submit_extra(const void *in, size_t inBytes, GpuSubmitted *out, bool incomplete_manifest,
++                           const uint64_t *raw_writes, size_t raw_write_count);
++#endif
+ bool connect(io_service_t accelerator);
+ const GpuInfo &info();
+ const GpuPage *page();
+diff --git a/backend/queue.cc b/backend/queue.cc
+index 994c79b..6c0aa8b 100644
+--- a/backend/queue.cc
++++ b/backend/queue.cc
+@@ -51,8 +51,9 @@ static std::vector<GpuPoint> points(std::span<const EventPoint> events) {
+     return result;
+ }
+ 
+-uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
+-                std::span<const EventPoint> waits, std::span<const EventPoint> signals) {
++static uint64_t submit_impl(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
++                            std::span<const EventPoint> waits, std::span<const EventPoint> signals, std::span<const uint64_t> rawWrites) {
++    (void)rawWrites;
+     std::vector<GpuSurfaceUse> uses;
+     for (const SurfaceUse &use : surfaces)
+         uses.push_back({.bo = tu_darwin_handle(tu_device_memory_from_handle(use.surface)->bo),
+@@ -69,13 +70,42 @@ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> comman
+     queue->surfaces = uses;
+     queue->waits = waited;
+     queue->signals = signalled;
++#ifdef WUJI_4147
++    queue->raw_writes = rawWrites;
++#endif
+     queue->value = 0;
+     const bool accepted = queue->tu.vk.driver_submit(&queue->tu.vk, &job) == VK_SUCCESS;
++#ifdef WUJI_4147
++    queue->raw_writes = {};
++#endif
+     if (queue->value)                                  // the first jobs of a refused submission may be running
+         state(d).jobs.add(queue, queue->value);
+     return accepted ? queue->value : 0;
+ }
+ 
++uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
++                std::span<const EventPoint> waits, std::span<const EventPoint> signals) {
++    return submit_impl(d, queue, commands, surfaces, waits, signals, {});
++}
++
++#ifdef WUJI_4147
++uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
++                std::span<const EventPoint> waits, std::span<const EventPoint> signals, std::span<const uint64_t> rawWrites) {
++    return submit_impl(d, queue, commands, surfaces, waits, signals, rawWrites);
++}
++#endif
++
++#ifdef WUJI_4147
++static_assert(uint8_t(IssueStatus::Pending) == uint8_t(kernel::IssueStatus::Pending) &&
++              uint8_t(IssueStatus::Issued) == uint8_t(kernel::IssueStatus::Issued) &&
++              uint8_t(IssueStatus::Failed) == uint8_t(kernel::IssueStatus::Failed) &&
++              uint8_t(IssueStatus::Unknown) == uint8_t(kernel::IssueStatus::Unknown));
++uint64_t queueHandle(const Queue *q) { return q->kernel.handle; }
++IssueStatus issuedRange(uint64_t handle, uint64_t first, uint64_t last, bool wait) {
++    return static_cast<IssueStatus>(kernel::issued_range(handle, first, last, wait));
++}
++uint64_t lastAccepted(const Queue *q) { return q->value; }
++#endif
+ uint64_t completed(const Queue *queue) { return kernel::slot(queue->kernel.value_slot); }
+ uint64_t newestFault(const Queue *queue) { return kernel::slot(queue->kernel.fault_slot); }
+ 
+diff --git a/backend/tu_knl_darwin.cc b/backend/tu_knl_darwin.cc
+index 6690895..e725df9 100644
+--- a/backend/tu_knl_darwin.cc
++++ b/backend/tu_knl_darwin.cc
+@@ -132,7 +132,11 @@ static char *append(char *to, std::span<const T> items) {
+ }
+ 
+ static VkResult submit_job(struct tu_darwin_queue *queue, std::span<const GpuIb> ibs, std::span<const GpuSurfaceUse> surfaces,
+-                           std::span<const GpuPoint> waits, std::span<const GpuPoint> signals) {
++                           std::span<const GpuPoint> waits, std::span<const GpuPoint> signals
++#ifdef WUJI_4147
++                           , bool incomplete_manifest = false, std::span<const uint64_t> raw_writes = {}
++#endif
++                           ) {
+     alignas(GpuSubmit) char message[GpuMaxInput];
+     *reinterpret_cast<GpuSubmit *>(message) = {
+         .queue = queue->kernel.handle, .ibs = uint16_t(ibs.size()), .surfaces = uint16_t(surfaces.size()),
+@@ -140,7 +144,14 @@ static VkResult submit_job(struct tu_darwin_queue *queue, std::span<const GpuIb>
+     };
+     const char *end = append(append(append(append(message + sizeof(GpuSubmit), ibs), surfaces), waits), signals);
+     GpuSubmitted done;
+-    if (kern_return_t failed = kernel::call(GpuMethodSubmit, message, end - message, &done, sizeof(done)))
++#ifdef WUJI_4147
++    const kern_return_t failed = (incomplete_manifest || !raw_writes.empty())
++                                     ? kernel::submit_extra(message, end - message, &done, incomplete_manifest, raw_writes.data(), raw_writes.size())
++                                     : kernel::call(GpuMethodSubmit, message, end - message, &done, sizeof(done));
++#else
++    const kern_return_t failed = kernel::call(GpuMethodSubmit, message, end - message, &done, sizeof(done));
++#endif
++    if (failed)
+         return vk_errorf(queue->tu.device, VK_ERROR_DEVICE_LOST, "submission refused: %#x", failed);
+     queue->value = done.value;
+     return VK_SUCCESS;
+@@ -192,7 +203,11 @@ static VkResult queue_submit(struct tu_queue *tu, void *submit, struct vk_sync_w
+         const bool last = end == ibs.size();
+         if (end == first && !last)
+             return vk_errorf(tu->device, VK_ERROR_UNKNOWN, "a command buffer among %zu streams is more than a job holds", ibs.size() - first);
+-        if (VkResult result = submit_job(queue, ibs.subspan(first, end - first), surfaces, waits, last ? signals : std::span<const GpuPoint>()))
++        if (VkResult result = submit_job(queue, ibs.subspan(first, end - first), surfaces, waits, last ? signals : std::span<const GpuPoint>()
++#ifdef WUJI_4147
++                                         , around && !queue->surfaces.empty(), last ? queue->raw_writes : std::span<const uint64_t>()
++#endif
++                                         ))
+             return result;
+         waits = {};
+         first = end;
+diff --git a/backend/tu_knl_darwin.h b/backend/tu_knl_darwin.h
+index d9023ca..85f814a 100644
+--- a/backend/tu_knl_darwin.h
++++ b/backend/tu_knl_darwin.h
+@@ -13,6 +13,9 @@ struct tu_darwin_queue {
+     // What tu.vk.driver_submit is to submit with the command buffers, and the value of the last job it did.
+     std::span<const GpuSurfaceUse> surfaces;
+     std::span<const GpuPoint> waits, signals;
++#ifdef WUJI_4147
++    std::span<const uint64_t> raw_writes;
++#endif
+     uint64_t value;
+ };
+ 
+diff --git a/backend/wuji.inc b/backend/wuji.inc
+new file mode 100644
+index 0000000..c29af71
+--- /dev/null
++++ b/backend/wuji.inc
+@@ -0,0 +1,1237 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Wuji 268. Use only the 0x4147 user client. The connection and page live as long as the Metal device.
++#include "NativeAdrenoABI.h"
++#include <mach/mach_time.h>
++#ifdef __APPLE__
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#endif
++#include <IOSurface/IOSurface.h>
++#include <syslog.h>
++#include <unistd.h>
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <list>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <thread>
++#include <vector>
++
++namespace kernel {
++namespace {
++using namespace std::chrono;
++constexpr auto bad = kIOReturnBadArgument;
++constexpr uint64_t alignment = 65536, line = 1ull << 32;
++// Wuji 268 BoImport and 4 KiB VM page granularity; GpuPageBytes (16 KiB) is only the status page and owned BoAlloc unit.
++constexpr uint64_t importPage = 4096;
++constexpr auto waitSlice = seconds(2);
++constexpr auto busyCallCap = milliseconds(1000);
++// The kernel frees a buffer once the connection's newest submission is done, which under constant load it never is. So that many closed
++// buffers, or bytes of them, make new work wait until the ring has run dry, and no longer than holdTime while they are freed.
++constexpr size_t mostRetired = 32;
++constexpr uint64_t mostRetiredBytes = 64ull << 20;     // of the 1 GiB that all processes share
++constexpr auto holdTime = milliseconds(4);
++constexpr size_t maxClosedQueues = 1024;
++constexpr size_t maxFailedHistory = 2048;
++constexpr uint64_t up(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
++
++enum class PageAccess { Invalid = 0, ReadOnlyImmutable = 1, Writable = 2, Uncertain = 3 };
++
++// Probes full contiguous VM coverage of [addr, addr + size) without altering application permissions.
++// ReadOnlyImmutable requires every sub-region to be readable, lack VM_PROT_WRITE in both current and max protection, with no gaps.
++PageAccess probe_pages_protection(uint64_t addr, uint64_t size) {
++    if (!addr || !size || addr > UINT64_MAX - size) return PageAccess::Invalid;
++#if defined(WUJI_PAGE_PROBE)
++    return static_cast<PageAccess>(WUJI_PAGE_PROBE(addr, size));
++#elif defined(__APPLE__)
++    mach_vm_address_t cur = addr;
++    const mach_vm_address_t stop = addr + size;
++    bool saw_write = false, saw_uncertain = false;
++    while (cur < stop) {
++        mach_vm_address_t reg = cur;
++        mach_vm_size_t reg_size = 0;
++        vm_region_basic_info_data_64_t info{};
++        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++        mach_port_t object_name = MACH_PORT_NULL;
++        const kern_return_t kr = mach_vm_region(mach_task_self(), &reg, &reg_size, VM_REGION_BASIC_INFO_64,
++                                                reinterpret_cast<vm_region_info_t>(&info), &count, &object_name);
++        if (object_name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object_name);
++        if (kr != KERN_SUCCESS) return kr == KERN_INVALID_ADDRESS ? PageAccess::Invalid : PageAccess::Uncertain;
++        if (!reg_size || reg > UINT64_MAX - reg_size || reg > cur) return PageAccess::Invalid;
++        if (!(info.protection & VM_PROT_READ)) return PageAccess::Invalid;
++        if (info.protection & VM_PROT_WRITE) saw_write = true;
++        else if (info.max_protection & VM_PROT_WRITE) saw_uncertain = true;
++        const mach_vm_address_t next = reg + reg_size;
++        if (next <= cur) return PageAccess::Uncertain;
++        cur = next;
++    }
++    return saw_write ? PageAccess::Writable : (saw_uncertain ? PageAccess::Uncertain : PageAccess::ReadOnlyImmutable);
++#else
++    return PageAccess::Writable;
++#endif
++}
++
++void push_failed(std::deque<uint64_t> &failed, uint64_t &dropped_up_to, uint64_t value) {
++    if (!failed.empty() && failed.back() == value) return;
++    failed.push_back(value);
++    while (failed.size() > maxFailedHistory) {
++        dropped_up_to = std::max(dropped_up_to, failed.front());
++        failed.pop_front();
++    }
++}
++
++IssueStatus range_status(uint64_t advanced, uint64_t submitted, bool closed, const std::deque<uint64_t> &failed,
++                         uint64_t dropped_up_to, bool lost, uint64_t first, uint64_t last) {
++    if (!first || !last || first > last) return IssueStatus::Unknown;
++    if (advanced < last) {
++        if (lost) return IssueStatus::Failed;
++        if (closed && submitted < last) return IssueStatus::Unknown;
++        return IssueStatus::Pending;
++    }
++    const auto it = std::lower_bound(failed.begin(), failed.end(), first);
++    if (it != failed.end() && *it <= last) return IssueStatus::Failed;
++    if (first <= dropped_up_to) return IssueStatus::Unknown;
++    return IssueStatus::Issued;
++}
++
++// 268 sets SCTLR_EL1.UCI=1 (osfmk/arm64/proc_reg.h:763) while gpu_hw_coherent=0 and libsystem _sys_dcache_flush is a barrier only.
++// Clean+invalidate GPU-written client memory in EL0 with 64B stride (safe for Oryon 64B and Apple 128B lines) so reused CPU reads see fresh data.
++void invalidate_cpu_range(const void *base, size_t bytes) {
++#if defined(__aarch64__) && defined(__APPLE__)
++    if (!base || !bytes) return;
++    constexpr uintptr_t stride = 64;
++    const uintptr_t start = reinterpret_cast<uintptr_t>(base) & ~(stride - 1);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(base) + bytes;
++    for (uintptr_t addr = start; addr < end; addr += stride)
++        __asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
++    __asm__ volatile("dsb sy" : : : "memory");
++#elif defined(WUJI_CLEANED)
++    WUJI_CLEANED(base, bytes);                          // what tests see of it
++#else
++    (void)base;
++    (void)bytes;
++#endif
++}
++
++struct Timeline {
++    uint64_t handle = 0;
++    uint32_t slot = 0;
++    bool queue = false;
++    bool closed = false;
++    uint64_t submitted = 0, issued = 0, advanced = 0;
++    std::deque<uint64_t> failed_values;
++    uint64_t history_dropped_up_to = 0;
++};
++using Ref = std::shared_ptr<Timeline>;
++struct Point { Ref timeline; uint64_t value; };
++struct Buffer {
++    uint64_t native = 0, base = 0, size = 0, cpu = 0, offset = 0;
++    uint64_t born = 0, closed_at = 0;
++    uint64_t client = 0;                                // of pages: where, and how often they are being cleaned right now
++    unsigned cleaning = 0;
++    uint32_t token = 0, state = GpuBoKeep;
++    IOSurfaceRef surface = nullptr;
++    bool closed = false, owned = false, pages = false, readonly = false, reaping = false;
++};
++struct DropState {
++    uint64_t native = 0, cpu = 0;
++    uint32_t token = 0;
++    IOSurfaceRef surface = nullptr;
++    kern_return_t rc = KERN_SUCCESS;
++};
++struct SurfaceAccess {
++    uint64_t native;
++    uint32_t pages;
++    uint32_t flags;
++};
++struct Job {
++    Ref queue;
++    uint64_t number = 0, value = 0, fence = 0;
++    size_t next_batch = 0;
++    milliseconds busy_elapsed{0};
++    bool incomplete_manifest = false;
++    bool dead = false;
++    std::vector<Point> waits, signals;
++    std::vector<NativeAdrenoAbiSubmit> batches;
++    std::vector<SurfaceAccess> accesses;
++    std::vector<IOSurfaceRef> writes;
++    std::vector<uint64_t> written_pages;                // handles
++};
++struct ClosedQueue {
++    std::weak_ptr<Timeline> live;
++    uint64_t submitted = 0, advanced = 0, history_dropped_up_to = 0;
++    std::deque<uint64_t> failed_values;
++};
++
++struct Bridge {
++    io_connect_t port = 0;
++    GpuInfo facts{};
++    alignas(GpuPageBytes) GpuPage status{};
++    mach_timebase_info_data_t timebase{};
++    uint64_t begin = 0, end = 0, next = 0, serial = 0, manifest_seq = 0;
++    bool has_manifest = false, issuing = false, desktop = false;
++    const Job *issuing_job = nullptr;
++    unsigned active_io = 0;
++    milliseconds patience{12000};                       // without any progress of the ring before the GPU counts as lost
++    int clean_surfaces = 1;                             // see cleans_surfaces()
++    steady_clock::time_point clean_looked{};
++    bool hold = false, freeing = false;                 // no new work until the ring is dry; a BoFree is under way
++    unsigned wanted = 0;                                // callers that wait for memory
++    uint64_t freed = 0, issue_passes = 0;
++    std::mutex mutex;
++    std::condition_variable changed, chores;            // for callers and the completion thread; for the issuing and the freeing thread
++    std::weak_ptr<Timeline> slots[GpuPageSlots];
++    std::map<uint64_t, Ref> timelines;
++    std::map<uint64_t, ClosedQueue> closed_queues;
++    std::map<uint64_t, Buffer> buffers;
++    std::map<uint64_t, uint64_t> addresses;             // base -> handle, including closed but live mappings
++    std::set<uint64_t> active_pages;                    // live GpuBoPages handles for SubmitManifest
++    std::deque<uint64_t> retired;
++    std::set<uint64_t> unfinished;                      // all submitted jobs (2048 cap)
++    std::set<uint64_t> unfinished_gpu;                  // jobs with GPU work or surface writes (BO liveness)
++    std::set<uint64_t> queued_gpu;                      // those of them not on the ring yet
++    std::list<Job> pending, running;
++    std::thread completer, issuer, reaper;              // each waits in the kernel for something the others must not wait for
++
++    kern_return_t io(uint32_t method, const void *in, size_t count, void *out = nullptr, size_t bytes = 0) {
++        size_t got = bytes;
++        const auto rc = IOConnectCallMethod(port, method, nullptr, 0, in, count, nullptr, nullptr, out, out ? &got : nullptr);
++        return !rc && got != bytes ? kIOReturnBadMessageID : rc;
++    }
++    template<class T> bool get(uint32_t method, T &out) { return !io(method, nullptr, 0, &out, sizeof out); }
++    uint64_t ticks(uint64_t ns) const { return ns * timebase.denom / timebase.numer; }
++
++    bool start(io_service_t service) {
++        NativeAdrenoAbiParams p{};
++        NativeAdrenoAbiDeviceInfo d{};
++        NativeAdrenoAbiTimestamp t{};
++        if (IOServiceOpen(service, mach_task_self(), 0x4147, &port) || !get(NativeAdrenoMethodQuery, p) ||
++            p.abi_version != NativeAdrenoAbiVersion || !(p.flags & NativeAdrenoParamsHostImport) ||
++            !(p.flags & NativeAdrenoParamsOwnedCoherent) || !get(NativeAdrenoMethodGetDeviceInfo, d) ||
++            !(d.flags & NativeAdrenoDeviceClientIova) || d.chip_id != shader::chipID || d.uche_trap_base != shader::ucheTrapBase ||
++            !d.va_start || !d.va_size || d.va_start > UINT64_MAX - d.va_size || !p.max_bo_bytes ||
++            mach_timebase_info(&timebase) || !timebase.numer || !timebase.denom) return false;
++        has_manifest = (p.flags & NativeAdrenoParamsSubmitManifest) != 0;
++        begin = d.va_start;
++        end = begin + d.va_size;
++        const uint64_t before = mach_absolute_time();
++        if (!get(NativeAdrenoMethodGetTimestamp, t)) return false;
++        status.clock_zero = before + (mach_absolute_time() - before) / 2 - ticks(GpuTicksToNs(t.ticks));
++        // Wuji reports OwnedCoherent even for forced write-combine mappings. Do not expose cached memory or assume RT fuses.
++        facts = {d.chip_id, 0, uintptr_t(&status), d.gmem_base, d.uche_trap_base, d.gmem_bytes, d.highest_bank_bit,
++                 d.ubwc_swizzle, d.ubwc_version, d.macrotile_mode, 6, std::min<uint64_t>(p.max_bo_bytes, 256ull << 20),
++                 std::min<uint64_t>(d.va_size / 2, 1ull << 30)};
++#ifdef __APPLE__
++        desktop = !strcmp(getprogname(), "WindowServer");
++#endif
++        if (desktop) patience = seconds(30);
++        if (const char *set = getenv("WUJI_SURFACE_CLEAN")) clean_surfaces = strcmp(set, "0") != 0;
++        completer = std::thread([this] { complete(); });
++        issuer = std::thread([this] { issue(); });
++        reaper = std::thread([this] { reclaim(); });
++        return true;
++    }
++
++    void lose() {
++        __atomic_store_n(&status.lost, 1u, __ATOMIC_RELEASE);
++        changed.notify_all();
++        chores.notify_all();
++    }
++    ~Bridge() {
++        { std::lock_guard lock(mutex); lose(); }
++        for (auto *thread : {&completer, &issuer, &reaper})
++            if (thread->joinable()) thread->join();
++        {
++            std::unique_lock lock(mutex);
++            changed.wait(lock, [&] { return !issuing && active_io == 0; });
++        }
++        // Closing the connection transfers any outstanding mappings to the kernel's fence-based teardown.
++        if (port) IOServiceClose(port);
++        for (auto &[id, b] : buffers) if (b.surface) CFRelease(b.surface);
++    }
++
++    uint64_t reserve(uint64_t size) {
++        uint64_t at = begin;
++        auto fits = [&](uint64_t stop) {
++            if (at > UINT64_MAX - alignment) return false;
++            at = up(at, alignment);
++            if (size > line - (at & (line - 1))) {
++                if (at > UINT64_MAX - line) return false;
++                at = up(at, line);
++            }
++            return at < stop && size <= stop - at;
++        };
++        for (auto [base, id] : addresses) {
++            if (fits(base)) return at;
++            at = base + buffers.find(id)->second.size;
++        }
++        return fits(end) ? at : 0;
++    }
++
++    void drop_unlocked(DropState &d) {
++        d.rc = KERN_SUCCESS;
++        if (d.cpu) {
++            const auto rc = IOConnectUnmapMemory64(port, d.token, mach_task_self(), d.cpu);
++            if (!rc) d.cpu = 0;
++            else if (!d.rc) d.rc = rc;
++        }
++        if (d.token && !d.cpu) {
++            NativeAdrenoAbiBoCpuUnmap unmap{d.native, d.token, 0};
++            const auto rc = io(NativeAdrenoMethodBoCpuUnmap, &unmap, sizeof unmap);
++            if (!rc) d.token = 0;
++            else if (!d.rc) d.rc = rc;
++        }
++        if (d.native && !d.token && !d.cpu) {
++            NativeAdrenoAbiBoFree req{d.native};
++            const auto rc = io(NativeAdrenoMethodBoFree, &req, sizeof req);
++            if (!rc) d.native = 0;
++            else if (!d.rc) d.rc = rc;
++        } else if (d.native && d.rc != KERN_SUCCESS && d.rc != kIOReturnBusy) {
++            NativeAdrenoAbiBoFree req{d.native};
++            if (!io(NativeAdrenoMethodBoFree, &req, sizeof req)) {
++                d.native = 0;
++                d.token = 0;
++            }
++        }
++        if (!d.native && !d.token && !d.cpu && d.surface) {
++            CFRelease(d.surface);
++            d.surface = nullptr;
++        }
++    }
++
++    static bool used_by(const std::set<uint64_t> &jobs, const Buffer &b) {
++        const auto it = jobs.upper_bound(b.born);
++        return it != jobs.end() && *it <= b.closed_at;
++    }
++
++    // Whether enough closed buffers wait only for what is on the ring. One that a job still to be issued needs would not get free by waiting.
++    bool due() const {
++        size_t count = 0;
++        uint64_t bytes = 0;
++        for (uint64_t id : retired) {
++            const Buffer &b = buffers.find(id)->second;
++            if (used_by(queued_gpu, b)) continue;
++            bytes += b.size;
++            if (++count > (wanted ? 0 : mostRetired) || bytes > mostRetiredBytes) return true;
++        }
++        return false;
++    }
++
++    std::deque<uint64_t>::iterator find_idle() {
++        return std::ranges::find_if(retired, [&](uint64_t id) { return !used_by(unfinished_gpu, buffers.find(id)->second); });
++    }
++    std::list<Job>::iterator find_ready() {
++        return std::ranges::find_if(pending, [&](const Job &job) {
++            return job.queue->advanced + 1 == job.value && (job.dead || ready(job.waits));
++        });
++    }
++
++    // Frees one closed buffer, with the lock released during the kernel calls.
++    void free_one(std::unique_lock<std::mutex> &lock, std::deque<uint64_t>::iterator chosen) {
++        const uint64_t id = *chosen;
++        retired.erase(chosen);
++        Buffer &b = buffers.at(id);
++        b.reaping = freeing = true;
++        DropState d{b.native, b.cpu, b.token, b.surface, KERN_SUCCESS};
++        b.surface = nullptr;
++        lock.unlock();
++        drop_unlocked(d);
++        lock.lock();
++        b.cpu = d.cpu;
++        b.token = d.token;
++        b.native = d.native;
++        b.surface = d.surface;
++        b.reaping = freeing = false;
++        if (!d.cpu && !d.token && !d.native) {
++            ++freed;
++            addresses.erase(b.base);
++            active_pages.erase(id);
++            buffers.erase(id);
++            changed.notify_all();
++            chores.notify_all();
++            return;
++        }
++        retired.push_front(id);
++        chores.notify_all();
++        if (d.rc != kIOReturnBusy) lose();
++        else if (!status.lost) chores.wait_for(lock, milliseconds(20));
++    }
++
++    // The freeing thread. BoFree waits for the connection's newest submission, so neither completions nor callers may wait for it.
++    void reclaim() {
++        std::unique_lock lock(mutex);
++        steady_clock::time_point until{};
++        while (!status.lost) {
++            if (!running.empty() || issuing) {
++                hold = hold || due();
++                chores.wait(lock);
++                until = steady_clock::now() + holdTime;
++                continue;
++            }
++            const auto idle = find_idle();
++            const bool none = idle == retired.end();
++            const bool hold_expired = hold && steady_clock::now() > until;
++            if (none || hold_expired) {
++                const bool had_hold = hold;
++                hold = false;
++                if (had_hold) {
++                    chores.notify_all();
++                    if (!none && !wanted && find_ready() != pending.end()) {
++                        const uint64_t pass = issue_passes;
++                        chores.wait(lock, [&] {
++                            return status.lost || !running.empty() || issuing || issue_passes != pass || wanted > 0 ||
++                                   find_ready() == pending.end();
++                        });
++                        continue;
++                    }
++                }
++            }
++            if (!none) {
++                if (!hold && !wanted && find_ready() != pending.end()) {
++                    chores.notify_all();
++                    const uint64_t pass = issue_passes;
++                    chores.wait(lock, [&] {
++                        return status.lost || !running.empty() || issuing || issue_passes != pass || wanted > 0 ||
++                               find_ready() == pending.end();
++                    });
++                    continue;
++                }
++                free_one(lock, idle);
++                continue;
++            }
++            chores.wait(lock);
++        }
++    }
++
++    // Waits until something closed is freed. False when nothing is going to be: at most a job that waits for an event keeps some.
++    bool make_room(std::unique_lock<std::mutex> &lock) {
++        const uint64_t before = freed;
++        ++wanted;
++        chores.notify_all();
++        changed.wait_for(lock, patience, [&] {
++            return status.lost || freed != before ||
++                   (!freeing && (retired.empty() || (running.empty() && !issuing && find_ready() == pending.end() && find_idle() == retired.end())));
++        });
++        --wanted;
++        return !status.lost && freed != before;
++    }
++
++    kern_return_t create(std::unique_lock<std::mutex> &lock, const GpuBoCreate &r, GpuBoCreated &out) {
++        if (r.flags & (GpuBoSparse | GpuBoCached)) return kIOReturnUnsupported;
++        const bool owned = r.source == GpuBoNew;
++        const bool is_pages = r.source == GpuBoPages;
++        uint64_t address = r.object, bytes = r.bytes, offset = 0;
++        IOSurfaceRef surface = nullptr;
++        if (r.source == GpuBoSurface) {
++            if (!address || address > UINT32_MAX || bytes || r.flags) return bad;
++            ++active_io;
++            lock.unlock();
++            surface = IOSurfaceLookup(uint32_t(address));
++            if (surface) {
++                address = uintptr_t(IOSurfaceGetBaseAddress(surface));
++                bytes = IOSurfaceGetAllocSize(surface);
++                offset = address % importPage;
++            }
++            lock.lock();
++            --active_io;
++            changed.notify_all();
++            if (!surface) return bad;
++            if (status.lost) {
++                lock.unlock();
++                CFRelease(surface);
++                lock.lock();
++                return kIOReturnAborted;
++            }
++        } else if (owned) {
++            if (address || (r.flags & ~(GpuBoNoCpu | GpuBoGpuReadOnly | GpuBoUnbacked))) return bad;
++        } else if (!is_pages || (r.flags & ~GpuBoGpuReadOnly) || (address | bytes) % importPage) {
++            return bad;
++        }
++        auto release_surface = [&] {
++            if (!surface) return;
++            auto s = surface;
++            surface = nullptr;
++            ++active_io;
++            lock.unlock();
++            CFRelease(s);
++            lock.lock();
++            --active_io;
++            changed.notify_all();
++        };
++        if (!bytes || bytes > facts.max_bo_bytes || (!owned && !address) || address > UINT64_MAX - bytes) {
++            release_surface();
++            return bad;
++        }
++        const uint64_t size = up(bytes + offset, owned ? uint64_t(GpuPageBytes) : importPage);
++        if (size > facts.max_bo_bytes || size > end - begin) {
++            release_surface();
++            return bad;
++        }
++        if (buffers.size() >= 16384) { release_surface(); return kIOReturnNoResources; }
++        const uint64_t base = reserve(size);
++        if (!base) { release_surface(); return kIOReturnNoMemory; }
++
++        const uint64_t id = ++next;
++        Buffer placeholder{};
++        placeholder.base = base;
++        placeholder.size = size;
++        placeholder.offset = offset;
++        placeholder.owned = owned;
++        placeholder.pages = is_pages;
++        if (is_pages) placeholder.client = address;
++        placeholder.readonly = (r.flags & GpuBoGpuReadOnly) != 0;
++        placeholder.closed = true;
++        placeholder.reaping = true;
++        buffers.emplace(id, placeholder);
++        addresses.emplace(base, id);
++
++        DropState d{0, 0, 0, surface, KERN_SUCCESS};
++        surface = nullptr;
++        ++active_io;
++        lock.unlock();
++
++        kern_return_t rc = KERN_SUCCESS;
++        bool proven_readonly = (r.flags & GpuBoGpuReadOnly) != 0;
++        PageAccess pre_access = PageAccess::Writable;
++        if (is_pages) {
++            pre_access = probe_pages_protection(address - offset, size);
++            if (pre_access == PageAccess::Invalid) rc = bad;
++        }
++        NativeAdrenoAbiBoAlloc alloc{size, 14, 0};
++        NativeAdrenoAbiBoImport import{address - offset, size};
++        NativeAdrenoAbiBoAllocReply made{};
++        if (!rc) {
++            rc = owned ? io(NativeAdrenoMethodBoAlloc, &alloc, sizeof alloc, &made, sizeof made)
++                       : io(NativeAdrenoMethodBoImport, &import, sizeof import, &made, sizeof made);
++        }
++        if (!rc && !made.handle) rc = bad;
++        if (!rc) {
++            d.native = made.handle;
++            if (is_pages) {
++                const PageAccess post_access = probe_pages_protection(address - offset, size);
++                if (post_access == PageAccess::Invalid) rc = bad;
++                else if (pre_access == PageAccess::ReadOnlyImmutable && post_access == PageAccess::ReadOnlyImmutable)
++                    proven_readonly = true;
++            }
++        }
++        if (!rc) {
++            // Zeros the kernel filled fresh pages with may still be in the cache, on pages it does not count as modified. They must not be
++            // written back over what the GPU draws.
++            if (!owned) invalidate_cpu_range(reinterpret_cast<const void *>(address), bytes);
++            NativeAdrenoAbiBoMap map{d.native, base, proven_readonly ? 1u : 3u, 0, 2, 0};
++            NativeAdrenoAbiBoMapReply mapped{};
++            rc = io(NativeAdrenoMethodBoMap, &map, sizeof map, &mapped, sizeof mapped);
++            if (!rc && mapped.iova != base) rc = bad;
++        }
++        if (!rc && owned && !(r.flags & GpuBoNoCpu)) {
++            NativeAdrenoAbiBoCpuMap request{d.native};
++            NativeAdrenoAbiBoCpuMapReply view{};
++            rc = io(NativeAdrenoMethodBoCpuMap, &request, sizeof request, &view, sizeof view);
++            if (!rc && (!view.token || view.token > 16384)) rc = bad;
++            if (!rc) {
++                d.token = view.token;
++                if (view.bytes < size) rc = bad;
++            }
++            if (!rc) {
++                mach_vm_address_t cpu = 0;
++                mach_vm_size_t got = 0;
++                rc = IOConnectMapMemory64(port, d.token, mach_task_self(), &cpu, &got, kIOMapAnywhere);
++                if (!rc) {
++                    d.cpu = cpu;
++                    if (!cpu || got < size) rc = bad;
++                }
++            }
++        }
++        if (rc) drop_unlocked(d);
++
++        lock.lock();
++        if (!rc && status.lost) {
++            lock.unlock();
++            drop_unlocked(d);
++            lock.lock();
++            rc = kIOReturnAborted;
++        }
++        --active_io;
++        changed.notify_all();
++
++        auto bit = buffers.find(id);
++        if (rc) {
++            if (!d.cpu && !d.token && !d.native) {
++                addresses.erase(base);
++                buffers.erase(bit);
++            } else {
++                bit->second.cpu = d.cpu;
++                bit->second.token = d.token;
++                bit->second.native = d.native;
++                bit->second.surface = d.surface;
++                bit->second.reaping = false;
++                bit->second.born = 0;
++                bit->second.closed_at = serial;
++                retired.push_back(id);
++                chores.notify_all();
++                if (d.rc != kIOReturnBusy && !status.lost) lose();
++            }
++            return status.lost ? kIOReturnAborted : rc;
++        }
++        Buffer &b = bit->second;
++        b.native = d.native;
++        b.token = d.token;
++        b.cpu = d.cpu;
++        b.surface = d.surface;
++        b.readonly = proven_readonly;
++        b.born = serial;
++        b.closed = false;
++        b.reaping = false;
++        // Empty and volatile keep their mapping: 268 cannot rebind a CPU view at the same address.
++        if (r.flags & GpuBoUnbacked) b.state = GpuBoEmpty;
++        if (b.pages) active_pages.insert(id);
++        out = {id, b.base + b.offset, b.cpu, owned ? size : bytes};
++        return KERN_SUCCESS;
++    }
++
++    Ref timeline(uint64_t id) {
++        auto it = timelines.find(id);
++        return it == timelines.end() ? nullptr : it->second;
++    }
++    uint64_t read(const Ref &t) { return __atomic_load_n(&status.slots[t->slot], __ATOMIC_ACQUIRE); }
++    void signal(const Ref &t, uint64_t value) {
++        if (value > read(t)) __atomic_store_n(&status.slots[t->slot], value, __ATOMIC_RELEASE);
++    }
++    void record_fault(const Ref &q, uint64_t value) {
++        if (value > __atomic_load_n(&status.slots[q->slot + 1], __ATOMIC_ACQUIRE))
++            __atomic_store_n(&status.slots[q->slot + 1], value, __ATOMIC_RELEASE);
++    }
++    Ref allocate(bool queue, uint64_t initial) {
++        for (uint32_t i = 0; i + unsigned(queue) < GpuPageSlots; ++i) {
++            if (!slots[i].expired() || (queue && !slots[i + 1].expired())) continue;
++            const uint64_t handle = ++next;
++            Ref t = std::make_shared<Timeline>(Timeline{handle, i, queue});
++            slots[i] = t;
++            __atomic_store_n(&status.slots[i], initial, __ATOMIC_RELEASE);
++            if (queue) {
++                slots[i + 1] = t;
++                __atomic_store_n(&status.slots[i + 1], 0u, __ATOMIC_RELEASE);
++            }
++            timelines.emplace(handle, t);
++            return t;
++        }
++        return {};
++    }
++    void prune_closed_queues() {
++        if (closed_queues.size() < maxClosedQueues) return;
++        for (auto it = closed_queues.begin(); it != closed_queues.end(); ++it) {
++            if (it->second.live.expired()) {
++                closed_queues.erase(it);
++                return;
++            }
++        }
++    }
++    void advance_queue(const Ref &q, uint64_t value, bool failed) {
++        q->advanced = value;
++        if (failed) push_failed(q->failed_values, q->history_dropped_up_to, value);
++        else q->issued = value;
++        if (!q->closed) return;
++        if (auto it = closed_queues.find(q->handle); it != closed_queues.end()) {
++            it->second.advanced = q->advanced;
++            if (failed) push_failed(it->second.failed_values, it->second.history_dropped_up_to, value);
++        }
++    }
++    // Marks sourceless root jobs dead (leaving successors alive because dead jobs still emit signals when retired) and breaks pure cycles
++    // by marking the earliest-submitted unreachable job dead and recomputing reachability. Never touches issuing_job or next_batch > 0.
++    void mark_dead_jobs() {
++        if (pending.empty()) return;
++        bool has_closed_wait = false;
++        for (const Job &job : pending) {
++            if (job.dead || &job == issuing_job || job.next_batch > 0) continue;
++            for (const Point &p : job.waits) {
++                if (p.timeline->closed && read(p.timeline) < p.value) {
++                    has_closed_wait = true;
++                    break;
++                }
++            }
++            if (has_closed_wait) break;
++        }
++        if (!has_closed_wait) return;
++
++        auto has_any_producer = [&](const Point &p) -> bool {
++            if (read(p.timeline) >= p.value) return true;
++            if (!p.timeline->closed) return true;
++            if (p.timeline->queue) return p.timeline->submitted >= p.value;
++            for (const Job &rj : running)
++                for (const Point &s : rj.signals)
++                    if (s.timeline == p.timeline && s.value >= p.value) return true;
++            for (const Job &pj : pending)
++                for (const Point &s : pj.signals)
++                    if (s.timeline == p.timeline && s.value >= p.value) return true;
++            return false;
++        };
++
++        for (Job &job : pending) {
++            if (job.dead || &job == issuing_job || job.next_batch > 0) continue;
++            for (const Point &p : job.waits) {
++                if (!has_any_producer(p)) {
++                    job.dead = true;
++                    break;
++                }
++            }
++        }
++
++        std::vector<Job *> jobs;
++        jobs.reserve(pending.size());
++        for (Job &job : pending) jobs.push_back(&job);
++        const size_t n = jobs.size();
++        std::vector<uint8_t> reachable(n, 0);
++
++        auto point_reachable = [&](const Point &p) -> bool {
++            if (read(p.timeline) >= p.value) return true;
++            if (!p.timeline->closed) return true;
++            if (p.timeline->queue) {
++                if (p.timeline->submitted < p.value) return false;
++                if (p.timeline->advanced >= p.value) return true;
++                for (size_t i = 0; i < n; ++i)
++                    if (reachable[i] && jobs[i]->queue == p.timeline && jobs[i]->value == p.value) return true;
++                return false;
++            }
++            for (const Job &rj : running)
++                for (const Point &s : rj.signals)
++                    if (s.timeline == p.timeline && s.value >= p.value) return true;
++            for (size_t i = 0; i < n; ++i) {
++                if (!reachable[i]) continue;
++                for (const Point &s : jobs[i]->signals)
++                    if (s.timeline == p.timeline && s.value >= p.value) return true;
++            }
++            return false;
++        };
++
++        for (;;) {
++            std::fill(reachable.begin(), reachable.end(), 0);
++            bool progress = true;
++            while (progress) {
++                progress = false;
++                for (size_t i = 0; i < n; ++i) {
++                    if (reachable[i]) continue;
++                    const Job &job = *jobs[i];
++                    bool pred_ok = job.value == job.queue->advanced + 1;
++                    if (!pred_ok) {
++                        for (size_t j = 0; j < n; ++j)
++                            if (reachable[j] && jobs[j]->queue == job.queue && jobs[j]->value + 1 == job.value) {
++                                pred_ok = true;
++                                break;
++                            }
++                    }
++                    if (!pred_ok) continue;
++                    bool waits_ok = job.dead || &job == issuing_job || job.next_batch > 0;
++                    if (!waits_ok) {
++                        waits_ok = true;
++                        for (const Point &p : job.waits) {
++                            if (!point_reachable(p)) {
++                                waits_ok = false;
++                                break;
++                            }
++                        }
++                    }
++                    if (waits_ok) {
++                        reachable[i] = 1;
++                        progress = true;
++                    }
++                }
++            }
++            Job *victim = nullptr;
++            for (size_t i = 0; i < n; ++i) {
++                if (reachable[i] || jobs[i]->dead || jobs[i] == issuing_job || jobs[i]->next_batch > 0) continue;
++                if (!victim || jobs[i]->number < victim->number) victim = jobs[i];
++            }
++            if (!victim) break;
++            victim->dead = true;
++        }
++    }
++    bool points(std::vector<Point> &out, const char *&in, size_t count, bool signals = false) {
++        while (count--) {
++            GpuPoint p;
++            memcpy(&p, in, sizeof p);
++            in += sizeof p;
++            auto t = timeline(p.handle);
++            if (!t || (signals && t->queue)) return false;
++            out.push_back({t, p.value});
++        }
++        return true;
++    }
++    bool ready(const std::vector<Point> &points, bool any = false) {
++        for (const auto &p : points)
++            if ((read(p.timeline) >= p.value) == any) return any;
++        return !any;
++    }
++
++    bool build_manifest(const Job &job, const NativeAdrenoAbiSubmit &plain, NativeAdrenoAbiSubmitManifest &out) {
++        if (!has_manifest || job.incomplete_manifest) return false;
++        NativeAdrenoAbiSubmitAccessLegacy list[NativeAdrenoAbiMaxManifestLegacyAccesses];
++        uint32_t count = 0;
++        auto add = [&](uint64_t native, uint64_t pages, uint32_t flags) -> bool {
++            if (!native || !flags) return true;
++            if (!pages || pages > NativeAdrenoAccessPageCountMask) return false;
++            for (uint32_t i = 0; i < count; ++i) {
++                if (list[i].handle == native) {
++                    list[i].pages_and_flags |= flags;
++                    return true;
++                }
++            }
++            if (count >= NativeAdrenoAbiMaxManifestLegacyAccesses) return false;
++            list[count++] = {native, 0, (uint32_t(pages) & NativeAdrenoAccessPageCountMask) | flags};
++            return true;
++        };
++        for (const auto &a : job.accesses)
++            if (!add(a.native, a.pages, a.flags)) return false;
++        for (uint64_t pid : active_pages) {
++            auto it = buffers.find(pid);
++            if (it == buffers.end()) continue;
++            const Buffer &pb = it->second;
++            if (pb.reaping || !pb.native || pb.born >= job.number) continue;
++            if (pb.closed && pb.closed_at < job.number) continue;
++            const uint32_t flags = pb.readonly ? NativeAdrenoAccessFlagRead
++                                               : (NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite);
++            if (!add(pb.native, pb.size >> 12, flags)) return false;
++        }
++        if (!count) return false;
++        memset(&out, 0, sizeof out);
++        out.base = plain;
++        out.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
++        out.access_count = count;
++        out.manifest_seq = ++manifest_seq;
++        memcpy(out.accesses, list, count * sizeof(NativeAdrenoAbiSubmitAccessLegacy));
++        return true;
++    }
++
++    // Must be called with lock held. Releases lock during kernel Submit; serialized by issuing flag.
++    void drain_issue(std::unique_lock<std::mutex> &lock) {
++        if (issuing || hold || freeing || pending.empty()) return;
++        issuing = true;
++        const auto retire_to_running = [&](std::list<Job>::iterator job, bool failed) {
++            advance_queue(job->queue, job->value, failed);
++            queued_gpu.erase(job->number);
++            running.splice(running.end(), pending, job);
++            changed.notify_all();
++        };
++        while (!status.lost && !hold && !freeing) {
++            const auto job = find_ready();
++            if (job == pending.end()) break;
++            if (job->dead) {
++                job->batches.clear();
++                job->writes.clear();
++                job->written_pages.clear();
++                record_fault(job->queue, job->value);
++                retire_to_running(job, true);
++                continue;
++            }
++            if (job->batches.empty()) {
++                retire_to_running(job, false);
++                continue;
++            }
++            const NativeAdrenoAbiSubmit plain = job->batches[job->next_batch];
++            NativeAdrenoAbiSubmitManifest manifest{};
++            const bool use_manifest = build_manifest(*job, plain, manifest);
++            NativeAdrenoAbiSubmitReply reply{};
++            const auto call_start = steady_clock::now();
++            issuing_job = &*job;
++            lock.unlock();
++            const auto rc = use_manifest ? io(NativeAdrenoMethodSubmitManifest, &manifest, sizeof manifest, &reply, sizeof reply)
++                                         : io(NativeAdrenoMethodSubmit, &plain, sizeof plain, &reply, sizeof reply);
++            lock.lock();
++            issuing_job = nullptr;
++            if (rc == KERN_SUCCESS) {
++                job->fence = reply.fence;
++                job->next_batch++;
++                job->busy_elapsed = milliseconds{0};
++                if (job->next_batch == job->batches.size()) retire_to_running(job, false);
++                continue;
++            }
++            if (rc == kIOReturnBusy) {                  // the ring is full, for which the kernel itself has waited about a second
++                const auto call_ms = duration_cast<milliseconds>(steady_clock::now() - call_start);
++                job->busy_elapsed += std::min(call_ms, std::min<milliseconds>(waitSlice, busyCallCap));
++                if (!status.lost && !hold && !freeing && job->busy_elapsed < patience) {
++                    constexpr auto backoff = milliseconds(5);
++                    const auto wait_start = steady_clock::now();
++                    changed.wait_for(lock, backoff);
++                    if (!status.lost && !hold && !freeing) {
++                        const auto slept = duration_cast<milliseconds>(steady_clock::now() - wait_start);
++                        job->busy_elapsed += std::min(std::max(slept, milliseconds{1}), backoff);
++                    }
++                    continue;
++                }
++                if (hold || freeing) break;             // do not charge hold/reclaim pauses to this job's busy timeout
++            }
++            // Non-transient error (or exhausted busy): record fault and track any already-issued fence in running without claiming issued.
++            record_fault(job->queue, job->value);
++            job->batches.resize(job->next_batch);
++            retire_to_running(job, true);
++            if (rc == kIOReturnAborted || rc == kIOReturnNotReady || rc == kIOReturnNoDevice || rc == kIOReturnBusy) {
++                lose();
++                break;
++            }
++        }
++        issuing = false;
++        ++issue_passes;
++        changed.notify_all();
++        chores.notify_all();
++    }
++
++    // Issues what completions, signals or the end of a hold made ready. The kernel may hold a Submit for seconds, which must not keep the
++    // completion thread from reporting finished work.
++    void issue() {
++        std::unique_lock lock(mutex);
++        while (!status.lost) {
++            drain_issue(lock);
++            if (!status.lost) chores.wait(lock);
++        }
++    }
++
++    // The newest fence that is done, in [FROM, TO). Fences count the submissions of all processes: when another one keeps the ring busy it
++    // moves, when the GPU hangs it does not.
++    uint64_t newest_done(uint64_t from, uint64_t to) {
++        while (to > from + 1) {
++            NativeAdrenoAbiWaitFence look{from + (to - from) / 2, 0};
++            (io(NativeAdrenoMethodWaitFence, &look, sizeof look) ? to : from) = look.fence;
++        }
++        return from;
++    }
++
++    // Every frame of the desktop would pay for cleaning its whole surface, though hardly anything reads it with the CPU. The environment
++    // decides for any process; for the window server a file does, looked at once a second, so that both can be compared without a restart.
++    bool cleans_surfaces() {
++        const auto now = steady_clock::now();
++        if (desktop && now - clean_looked >= seconds(1)) {
++            clean_looked = now;
++            const int clean = access("/private/var/tmp/TurnipMetal.no-surface-clean", F_OK) != 0;
++            if (clean != clean_surfaces) syslog(LOG_NOTICE, "TurnipMetal: surface cache cleaning %s", clean ? "on" : "off");
++            clean_surfaces = clean;
++        }
++        return clean_surfaces;
++    }
++
++    // Client memory is cached and not coherent with the GPU: drops the lines of what JOB wrote, before anyone hears that it is done.
++    void show_writes(std::unique_lock<std::mutex> &lock, Job &job) {
++        if (job.writes.empty() && job.written_pages.empty()) return;
++        const auto surfaces = std::move(job.writes);
++        for (auto surface : surfaces) CFRetain(surface);
++        std::vector<std::pair<uintptr_t, uintptr_t>> raw_ranges;
++        std::vector<Buffer *> pages;                    // all buffers contributing to merged ranges stay pinned by cleaning > 0
++        for (uint64_t id : job.written_pages) {
++            auto it = buffers.find(id);
++            if (it == buffers.end()) continue;
++            Buffer &b = it->second;
++            if (b.closed || b.readonly || !b.client || !b.size || b.client > UINT64_MAX - b.size) continue;
++            ++b.cleaning;
++            pages.push_back(&b);
++            raw_ranges.emplace_back(uintptr_t(b.client), uintptr_t(b.client + b.size));
++        }
++        std::vector<std::pair<uintptr_t, uintptr_t>> merged;
++        if (!raw_ranges.empty()) {
++            std::ranges::sort(raw_ranges);
++            for (const auto &[lo, hi] : raw_ranges) {
++                if (merged.empty() || lo > merged.back().second) merged.emplace_back(lo, hi);
++                else merged.back().second = std::max(merged.back().second, hi);
++            }
++        }
++        ++active_io;
++        lock.unlock();
++        const bool clean = surfaces.empty() || cleans_surfaces();
++        for (auto surface : surfaces) {
++            if (!IOSurfaceLock(surface, kIOSurfaceLockAvoidSync, nullptr)) {
++                if (clean) invalidate_cpu_range(IOSurfaceGetBaseAddress(surface), IOSurfaceGetAllocSize(surface));
++                IOSurfaceUnlock(surface, kIOSurfaceLockAvoidSync, nullptr);     // which advances its seed
++            }
++            CFRelease(surface);
++        }
++        for (const auto &[lo, hi] : merged) invalidate_cpu_range(reinterpret_cast<const void *>(lo), size_t(hi - lo));
++        lock.lock();
++        --active_io;
++        for (Buffer *b : pages) --b->cleaning;
++        changed.notify_all();
++    }
++
++    void complete() {
++        std::unique_lock lock(mutex);
++        uint64_t done = 0;                              // the newest fence known to be
++        for (;;) {
++            changed.wait(lock, [&] { return status.lost || !running.empty(); });
++            if (status.lost) return;
++            Job &job = running.front();
++            if (!job.batches.empty()) {
++                kern_return_t rc = KERN_SUCCESS;
++                for (auto waited = waitSlice;; waited += waitSlice) {
++                    NativeAdrenoAbiWaitFence w{job.fence, uint64_t(nanoseconds(waitSlice).count())};
++                    lock.unlock();
++                    rc = io(NativeAdrenoMethodWaitFence, &w, sizeof w);
++                    const uint64_t moved = rc == kIOReturnTimeout ? newest_done(done, w.fence) : done;
++                    lock.lock();
++                    if (status.lost) return;
++                    if (moved != done) waited = {};
++                    done = moved;
++                    if (rc != kIOReturnTimeout || waited >= patience) break;
++                }
++                if (rc) {
++                    record_fault(job.queue, job.value);
++                    return lose();
++                }
++                done = std::max(done, job.fence);
++            }
++            show_writes(lock, job);
++            if (status.lost) return;
++            for (const auto &p : job.signals) signal(p.timeline, p.value);
++            signal(job.queue, job.value);
++            unfinished.erase(job.number);
++            unfinished_gpu.erase(job.number);
++            running.pop_front();
++            changed.notify_all();
++            chores.notify_all();
++        }
++    }
++
++    kern_return_t submit(std::unique_lock<std::mutex> &lock, const char *in, size_t bytes, GpuSubmitted &out,
++                         bool incomplete_manifest = false, const uint64_t *raw_writes = nullptr, size_t raw_write_count = 0) {
++        GpuSubmit r;
++        if (bytes < sizeof r) return bad;
++        memcpy(&r, in, sizeof r);
++        in += sizeof r;
++        auto q = timeline(r.queue);
++        if (!q || !q->queue || bytes != sizeof r + sizeof(GpuIb) * (r.ibs + r.surfaces + r.waits + r.signals)) return bad;
++        if (unfinished.size() >= 2048) return kIOReturnNoResources;
++        Job job{};
++        job.queue = q;
++        job.incomplete_manifest = incomplete_manifest;
++        for (unsigned i = 0; i < r.ibs; ++i) {
++            GpuIb ib;
++            memcpy(&ib, in, sizeof ib);
++            in += sizeof ib;
++            if (!ib.dwords || ib.dwords > 0xfffff || ib.iova % 4 || (ib.flags & ~GpuIbBegins)) return bad;
++            auto at = addresses.upper_bound(ib.iova);
++            if (at == addresses.begin()) return bad;
++            const Buffer &b = buffers.find((--at)->second)->second;
++            const uint64_t length = uint64_t(ib.dwords) * 4;
++            if (b.closed || !b.owned || !b.cpu || length > b.size || ib.iova - b.base > b.size - length) return bad;
++            // Separate command buffers on the ring, never resume a list with BV in the middle of a command buffer.
++            if (!i || (ib.flags & GpuIbBegins)) job.batches.emplace_back();
++            auto &batch = job.batches.back();
++            if (batch.buffer_count == NativeAdrenoAbiMaxBuffers) return kIOReturnNoResources;
++            batch.buffers[batch.buffer_count++] = {b.native, ib.iova, length};
++        }
++        auto note_write_buffer = [&](uint64_t id, const Buffer &b) {
++            if (b.pages) {
++                if (!b.readonly && std::ranges::find(job.written_pages, id) == job.written_pages.end()) job.written_pages.push_back(id);
++            } else if (b.surface && std::ranges::find(job.writes, b.surface) == job.writes.end()) {
++                job.writes.push_back(b.surface);
++            }
++        };
++        for (unsigned i = 0; i < r.surfaces; ++i) {
++            GpuSurfaceUse use;
++            memcpy(&use, in, sizeof use);
++            in += sizeof use;
++            auto b = buffers.find(use.bo);
++            if (b == buffers.end() || b->second.closed || (!b->second.surface && !b->second.pages) || !use.access || use.access & ~3u || use.zero)
++                return bad;
++            uint32_t mflags = 0;
++            if (use.access & GpuSurfaceRead) mflags |= NativeAdrenoAccessFlagRead;
++            if (use.access & GpuSurfaceWrite) mflags |= NativeAdrenoAccessFlagWrite;
++            job.accesses.push_back({b->second.native, uint32_t(b->second.size >> 12), mflags});
++            if (use.access & GpuSurfaceWrite) note_write_buffer(use.bo, b->second);
++        }
++        for (size_t i = 0; i < raw_write_count; ++i) {
++            const uint64_t iova = raw_writes[i];
++            if (!iova) continue;
++            auto at = addresses.upper_bound(iova);
++            if (at == addresses.begin()) {
++                job.incomplete_manifest = true;
++                continue;
++            }
++            const uint64_t id = (--at)->second;
++            const Buffer &b = buffers.find(id)->second;
++            if (b.closed || iova - b.base >= b.size) {
++                job.incomplete_manifest = true;
++                continue;
++            }
++            if (b.surface || b.pages) {
++                job.accesses.push_back({b.native, uint32_t(b.size >> 12), NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite});
++                note_write_buffer(id, b);
++            }
++        }
++        if (!points(job.waits, in, r.waits) || !points(job.signals, in, r.signals, true)) return bad;
++        out.value = job.value = ++q->submitted;
++        job.number = ++serial;
++        unfinished.insert(job.number);
++        if (!job.batches.empty() || !job.writes.empty() || !job.written_pages.empty()) {
++            unfinished_gpu.insert(job.number);
++            queued_gpu.insert(job.number);
++        }
++        pending.push_back(std::move(job));
++        drain_issue(lock);
++        return status.lost ? kIOReturnAborted : KERN_SUCCESS;
++    }
++
++    kern_return_t call(GpuMethod method, const void *input, size_t bytes, void *out, size_t size) {
++        if (bytes > GpuMaxInput || (bytes && !input) || (size && !out)) return bad;
++        const auto *in = static_cast<const char *>(input);
++        std::unique_lock lock(mutex);
++        if (status.lost) return kIOReturnAborted;
++        switch (method) {
++        case GpuMethodInfo:
++            if (bytes || size != sizeof facts) return bad;
++            memcpy(out, &facts, size);
++            return KERN_SUCCESS;
++        case GpuMethodBoCreate: {
++            GpuBoCreate r;
++            if (bytes != sizeof r || size != sizeof(GpuBoCreated)) return bad;
++            memcpy(&r, in, bytes);
++            for (;;) {
++                const uint64_t before = freed;          // by the freeing thread, maybe while this one was in the kernel
++                const auto rc = create(lock, r, *static_cast<GpuBoCreated *>(out));
++                if (rc != kIOReturnNoMemory && rc != kIOReturnNoResources) return rc;
++                if (freed == before && !make_room(lock)) return status.lost ? kIOReturnAborted : rc;
++            }
++        }
++        case GpuMethodBoState: {
++            GpuBoState r;
++            if (bytes != sizeof r || size != sizeof r) return bad;
++            memcpy(&r, in, bytes);
++            auto it = buffers.find(r.handle);
++            if (r.zero || r.state > GpuBoEmpty || it == buffers.end() || !it->second.owned || it->second.closed) return bad;
++            std::swap(r.state, it->second.state);
++            memcpy(out, &r, size);
++            return KERN_SUCCESS;
++        }
++        case GpuMethodQueueCreate: {
++            if (bytes || size != sizeof(GpuQueueCreated)) return bad;
++            auto t = allocate(true, 0);
++            if (!t) return kIOReturnNoResources;
++            *static_cast<GpuQueueCreated *>(out) = {next, t->slot, t->slot + 1};
++            return KERN_SUCCESS;
++        }
++        case GpuMethodEventCreate: {
++            GpuEventCreate r;
++            if (bytes != sizeof r || size != sizeof(GpuEventCreated)) return bad;
++            memcpy(&r, in, bytes);
++            if (r.zero) return bad;
++            if (r.port) return kIOReturnUnsupported;
++            auto t = allocate(false, r.initial);
++            if (!t) return kIOReturnNoResources;
++            *static_cast<GpuEventCreated *>(out) = {next, t->slot, 0};
++            return KERN_SUCCESS;
++        }
++        case GpuMethodEventSignal: {
++            GpuPoint p;
++            if (bytes != sizeof p || size) return bad;
++            memcpy(&p, in, bytes);
++            auto t = timeline(p.handle);
++            if (!t || t->queue) return bad;
++            signal(t, p.value);
++            changed.notify_all();
++            drain_issue(lock);
++            return status.lost ? kIOReturnAborted : KERN_SUCCESS;
++        }
++        case GpuMethodSubmit:
++            if (size != sizeof(GpuSubmitted)) return bad;
++            return submit(lock, in, bytes, *static_cast<GpuSubmitted *>(out));
++        case GpuMethodWait: {
++            GpuWait r;
++            if (bytes < sizeof r || size) return bad;
++            memcpy(&r, in, sizeof r);
++            in += sizeof r;
++            std::vector<Point> wanted;
++            if (!r.count || r.flags & ~GpuWaitAny || bytes != sizeof r + r.count * sizeof(GpuPoint) ||
++                !points(wanted, in, r.count)) return bad;
++            while (!status.lost && !ready(wanted, r.flags & GpuWaitAny)) {
++                if (r.deadline == UINT64_MAX) changed.wait(lock);
++                else {
++                    const uint64_t now = mach_absolute_time();
++                    if (now >= r.deadline) return kIOReturnTimeout;
++                    const auto left = std::min(r.deadline - now, ticks(60000000000ull));
++                    changed.wait_for(lock, nanoseconds(left * timebase.numer / timebase.denom));
++                }
++            }
++            return status.lost ? kIOReturnAborted : KERN_SUCCESS;
++        }
++        case GpuMethodClose: {
++            GpuHandle h;
++            if (bytes != sizeof h || size) return bad;
++            memcpy(&h, in, bytes);
++            if (auto tit = timelines.find(h.handle); tit != timelines.end()) {
++                auto t = tit->second;
++                t->closed = true;
++                if (t->queue) {
++                    prune_closed_queues();
++                    closed_queues[h.handle] = {t, t->submitted, t->advanced, t->history_dropped_up_to, t->failed_values};
++                }
++                timelines.erase(tit);
++                mark_dead_jobs();
++                changed.notify_all();
++                chores.notify_all();
++                return KERN_SUCCESS;
++            }
++            auto it = buffers.find(h.handle);
++            if (it == buffers.end() || it->second.closed) return bad;
++            it->second.closed = true;
++            it->second.closed_at = serial;
++            // The client may unmap its pages as soon as this returns.
++            changed.wait(lock, [&] {
++                auto cur = buffers.find(h.handle);
++                return cur == buffers.end() || !cur->second.cleaning;
++            });
++            if (buffers.find(h.handle) != buffers.end()) {
++                retired.push_back(h.handle);
++                chores.notify_all();
++            }
++            return status.lost ? kIOReturnAborted : KERN_SUCCESS;
++        }
++        default: return kIOReturnUnsupported;            // no exported events, OpenGL windows or sparse bindings
++        }
++    }
++};
++Bridge *bridge;
++} // namespace
++
++bool connect(io_service_t accelerator) {
++    std::unique_ptr<Bridge> b(new Bridge);
++    if (!b->start(accelerator)) return false;
++    bridge = b.release();                               // Metal has no device teardown. The kernel closes the port on task exit.
++    return true;
++}
++const GpuInfo &info() { return bridge->facts; }
++const GpuPage *page() { return &bridge->status; }
++kern_return_t call(GpuMethod m, const void *in, size_t n, void *out, size_t size) { return bridge->call(m, in, n, out, size); }
++
++kern_return_t submit_extra(const void *in, size_t inBytes, GpuSubmitted *out, bool incomplete_manifest,
++                           const uint64_t *raw_writes, size_t raw_write_count) {
++    if (inBytes > GpuMaxInput || (inBytes && !in) || !out) return bad;
++    std::unique_lock lock(bridge->mutex);
++    if (bridge->status.lost) return kIOReturnAborted;
++    return bridge->submit(lock, static_cast<const char *>(in), inBytes, *out, incomplete_manifest, raw_writes, raw_write_count);
++}
++
++IssueStatus issued_range(uint64_t handle, uint64_t first, uint64_t last, bool wait) {
++    if (!first || !last || first > last) return IssueStatus::Unknown;
++    std::unique_lock lock(bridge->mutex);
++    Ref t = bridge->timeline(handle);
++    if (!t) {
++        const auto it = bridge->closed_queues.find(handle);
++        if (it == bridge->closed_queues.end()) return IssueStatus::Unknown;
++        t = it->second.live.lock();
++        if (!t) {
++            const auto &c = it->second;
++            return range_status(c.advanced, c.submitted, true, c.failed_values, c.history_dropped_up_to,
++                                bridge->status.lost != 0, first, last);
++        }
++    }
++    if (!t->queue) return IssueStatus::Unknown;
++    if (wait) {
++        bridge->changed.wait(lock, [&] {
++            return bridge->status.lost || t->advanced >= last || (t->closed && t->submitted < last);
++        });
++    }
++    return range_status(t->advanced, t->submitted, t->closed, t->failed_values, t->history_dropped_up_to,
++                        bridge->status.lost != 0, first, last);
++}
++} // namespace kernel
+diff --git a/driver/Builds.mm b/driver/Builds.mm
+index 24d6fbe..9a1df99 100644
+--- a/driver/Builds.mm
++++ b/driver/Builds.mm
+@@ -327,6 +327,9 @@ void Builds::writeCompactedSize(AdrenoAccelerationStructure *structure, Place si
+     begin();
+     reach(structure, computes, 0);
+     reach(size.resource, 0, computes);
++#ifdef WUJI_4147
++    if (!size.resource && size.address) _recording.noteRawWrite(size.address);
++#endif
+     _recording.recordBarrier();
+     copyRows({.from = structure->_address + adreno::compactedSizeOffset, .to = size.address}, in64Bits ? 2 : 1, 1);
+ }
+diff --git a/driver/Capabilities.mm b/driver/Capabilities.mm
+index c59dbb1..47d5d1d 100644
+--- a/driver/Capabilities.mm
++++ b/driver/Capabilities.mm
+@@ -19,7 +19,7 @@ constexpr MTLGPUFamily families[] = {
+ // translated back to AIR 2.7, without what is newer. What else goes by the number, this device answers itself.
+ constexpr NSUInteger macFeatureProfile = 10003;
+ 
+-constexpr uint32_t threadgroupMemory = 32768;          // the A830's cs_shared_mem_size, freedreno_devices.py
++constexpr uint32_t threadgroupMemory = 32768;          // the A840's cs_shared_mem_size, freedreno_devices.py
+ 
+ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
+     return {
+@@ -112,17 +112,22 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
+ - (BOOL)supportsMTL4PSOSpecialization { return YES; }
+ - (BOOL)supportsMTL4Counters { return YES; }
+ - (BOOL)supportsMTL4LateBoundRenderTargets { return YES; }
+-- (BOOL)supportsMTL4PlacementSparse { return YES; }
++#ifdef WUJI_4147
++static constexpr BOOL sparseSupported = NO;
++#else
++static constexpr BOOL sparseSupported = YES;
++#endif
++- (BOOL)supportsMTL4PlacementSparse { return sparseSupported; }
+ - (BOOL)supportsMTLTextureViewPools { return YES; }
+ - (BOOL)supportsTensors { return YES; }
+ - (BOOL)supportsMultiPlaneTensors { return NO; }
+ - (BOOL)supportsMachineLearningCommandEncoders { return YES; }
+ 
+ // The base class knows the sizes of tiles, and has Apple's GPUs from Apple6 on make sparse resources.
+-- (BOOL)supportsPlacementSparse { return YES; }
+-- (BOOL)supportsSparseHeaps { return YES; }
+-- (BOOL)supportsSparseTextures { return YES; }
+-- (BOOL)supportsSparseDepthAttachments { return YES; }
++- (BOOL)supportsPlacementSparse { return sparseSupported; }
++- (BOOL)supportsSparseHeaps { return sparseSupported; }
++- (BOOL)supportsSparseTextures { return sparseSupported; }
++- (BOOL)supportsSparseDepthAttachments { return sparseSupported; }
+ 
+ // Memory is one for the CPU and the GPU.
+ - (BOOL)hasUnifiedMemory { return YES; }
+@@ -195,7 +200,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
+ // in CORPORATION, and so gets the set that asks least of a driver.
+ - (NSString *)vendorName { return @"QUALCOMM CORPORATION"; }
+ - (NSString *)familyName { return @"Adreno"; }
+-- (NSString *)productName { return @"830"; }
++- (NSString *)productName { return @"840"; }
+ - (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
+ - (NSUInteger)locationNumber { return 0; }
+ - (uint64_t)maxTransferRate { return 0; }
+diff --git a/driver/Compiler.mm b/driver/Compiler.mm
+index d4aa95e..5f1e3a0 100644
+--- a/driver/Compiler.mm
++++ b/driver/Compiler.mm
+@@ -136,9 +136,19 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
+ 
+ // Every way to a pipeline comes through here.
+ @interface AdrenoCompiler : MTLCompiler
++#ifdef WUJI_4147
++{
++@public
++    NSString *_wujiPluginPath;
++}
++- (NSString *)wujiPluginPath;
++#endif
+ @end
+ 
+ @implementation AdrenoCompiler
++#ifdef WUJI_4147
++- (NSString *)wujiPluginPath { return _wujiPluginPath; }
++#endif
+ 
+ - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptorInternal:(MTLRenderPipelineDescriptor *)descriptor
+                                                                              options:(NSUInteger)options
+@@ -194,17 +204,33 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
+ 
+ - (MTLCompiler *)newCompilerWithFlags:(uint64_t)flags {
+     NSBundle *bundle = [NSBundle bundleForClass:AdrenoDevice.class];
++#ifdef WUJI_268_DEFAULT
++    // Keep all trial-only files outside the daily bundle. The next boot can restore every original path.
++    NSString *root = bundle.bundlePath.stringByDeletingLastPathComponent;
++    bundle = [NSBundle bundleWithPath:[root stringByAppendingPathComponent:@"TurnipMetal.bundle"]];
++    if (!bundle) return nil;
++#endif
+     NSString *plugin = [bundle pathForResource:@"libAdrenoCompiler" ofType:@"dylib"];
+     // Metal's cache key covers the function, the pipeline and the driver's key; this identity covers the compiler. See metal_driver.py.
+     NSData *identity = [NSData dataWithContentsOfURL:[bundle URLForResource:@"compiler" withExtension:@"identity"]];
+     if (!plugin || identity.length != CC_SHA256_DIGEST_LENGTH) return nil;
+     static constexpr uint32_t chip = shader::chipID;
+     dispatch_data_t target = dispatch_data_create(&chip, sizeof chip, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++#ifdef WUJI_4147
++    AdrenoCompiler *compiler = [[AdrenoCompiler alloc] initWithTargetData:target
++                                                                cacheUUID:static_cast<const uint8_t *>(identity.bytes)
++                                                               pluginPath:plugin
++                                                                   device:self
++                                                            compilerFlags:flags];
++    if (compiler) compiler->_wujiPluginPath = [plugin copy];
++    return compiler;
++#else
+     return [[AdrenoCompiler alloc] initWithTargetData:target
+                                             cacheUUID:static_cast<const uint8_t *>(identity.bytes)
+                                            pluginPath:plugin
+                                                device:self
+                                         compilerFlags:flags];
++#endif
+ }
+ 
+ - (int)llvmVersion { return shader::bitcodeVersion; }
+diff --git a/driver/Draws.h b/driver/Draws.h
+index 900ad7f..5950b68 100644
+--- a/driver/Draws.h
++++ b/driver/Draws.h
+@@ -111,7 +111,6 @@ private:
+     EachColor _colorMap = alike;                       // the attachment of each colour of a pipeline that maps them
+     EachColor _placed = alike;                         // the colour of the bound pipeline that each attachment is
+     void placeColors();
+-    uint8_t tenBitColors() const;
+     void placeColors(const EachColor &placed);
+ 
+     uint32_t _views = shader::viewPlace(0, 0, 0);
+diff --git a/driver/Draws.mm b/driver/Draws.mm
+index 2b9dea1..3bf5250 100644
+--- a/driver/Draws.mm
++++ b/driver/Draws.mm
+@@ -286,32 +286,17 @@ void Draws::placeColors(const EachColor &placed) {
+     vkCmdSetRenderingInputAttachmentIndices(_commands, &read);
+ }
+ 
+-// Those of the pipeline's colours whose attachments have ten bits.
+-uint8_t Draws::tenBitColors() const {
+-    const uint8_t attachments = _pass.tenBitColors();
+-    if (!_pipeline->_mapsColors || !attachments) return attachments;
+-    uint8_t colors = 0;
+-    for (uint32_t color = 0; color < 8; color++)
+-        if (_colorMap[color] < 8 && attachments >> _colorMap[color] & 1) colors |= 1 << color;
+-    return colors;
+-}
+-
+ // Everything a draw needs besides itself; false when it cannot be drawn.
+ bool Draws::prepare(const Topology &topology, bool meshed) {
+     if (!_pipeline || _pipeline->_tile.pipeline || (_pipeline->_mesh.pipeline && !meshed)) {
+         _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
+         return false;
+     }
+-    if (_pipelineChanged || _colorMapChanged || _fragment.changed()) {
++    if (_pipelineChanged || _fragment.changed()) {
+         // The fragment function is compiled for the textures that hold codes.
+         AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
+         if (!fitting) return false;
+-        const VkPipeline wanted = [fitting pipelineForRates:_pass.rates() != nil tenBitColors:tenBitColors()];
+-        if (!wanted) {
+-            _recording.failWithoutMemoryFor(@"a pipeline");
+-            return false;
+-        }
+-        if (wanted != _bound) {
++        if (const VkPipeline wanted = _pass.rates() ? [fitting pipelineForRates] : fitting->_pipeline; wanted != _bound) {
+             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
+             _bound = wanted;
+         }
+@@ -480,10 +465,6 @@ bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipel
+         _recording.fail(@"a render pipeline with vertex attribute offsets over 4095 bytes for commands that bring their vertex buffers");
+         return false;
+     }
+-    if (any && _pass.tenBitColors()) {
+-        _recording.fail(@"commands that bring their pipelines, in a frame of the compositor's");
+-        return false;
+-    }
+     const bool patched = _pipeline && _pipeline->_tessellation.vertices;
+     if (patched && !commands->_layout.patches) {
+         _recording.fail(@"a render pipeline of patches for an indirect command buffer that draws none");
+diff --git a/driver/Events.mm b/driver/Events.mm
+index 58783b9..2a68f4c 100644
+--- a/driver/Events.mm
++++ b/driver/Events.mm
+@@ -54,6 +54,9 @@ Notifications<NotificationKernel> &notifications(adreno::Device *gpu) {
+     return [self initWithDevice:device event:adreno::makeEvent(device->_gpu, 0)];
+ }
+ - (instancetype)initWithDevice:(AdrenoDevice *)device port:(mach_port_t)port label:(NSString *)label {
++#ifdef WUJI_4147
++    if (!port) return nil;
++#endif
+     self = [self initWithDevice:device event:adreno::openEvent(device->_gpu, port)];
+     self.label = label;
+     return self;
+@@ -85,7 +88,13 @@ Notifications<NotificationKernel> &notifications(adreno::Device *gpu) {
+     }
+ }
+ - (uint64_t)labelTraceID { return 0; }
+-- (MTLSharedEventHandle *)newSharedEventHandle { return [[MTLSharedEventHandle alloc] initWithSharedEvent:self]; }
++- (MTLSharedEventHandle *)newSharedEventHandle {
++#ifdef WUJI_4147
++    return nil;
++#else
++    return [[MTLSharedEventHandle alloc] initWithSharedEvent:self];
++#endif
++}
+ - (BOOL)supportsRollback { return NO; }
+ - (BOOL)enableBarrier { return NO; }
+ - (void)setEnableBarrier:(BOOL)enable {}
+diff --git a/driver/Memory.h b/driver/Memory.h
+index 836a137..3c7efbe 100644
+--- a/driver/Memory.h
++++ b/driver/Memory.h
+@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
+     bool _sparse;                                      // addresses, whose memory others own: see SparseTiles
+     bool _givenUp;                                     // made purgeable, and there was no memory to undo that with
+     IOSurfaceRef _Nullable _surface;                   // whose memory this is, and other processes' too
++    void *_Nullable _bytes;                            // or the client's
+ }
+ + (nullable instancetype)allocate:(NSUInteger)bytes
+                         alignment:(NSUInteger)alignment
+diff --git a/driver/Memory.mm b/driver/Memory.mm
+index b0d06fb..6cd4912 100644
+--- a/driver/Memory.mm
++++ b/driver/Memory.mm
+@@ -22,8 +22,7 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
+ 
+ @implementation AdrenoMemory {
+     void (^_deallocator)(void *, NSUInteger);
+-    void *_bytes;                                      // the client's, and how many
+-    NSUInteger _length;
++    NSUInteger _length;                                // of the client's bytes
+     MTLPurgeableState _purgeable;
+ }
+ 
+diff --git a/driver/MetalSPI.h b/driver/MetalSPI.h
+index ab8e4b6..d772118 100644
+--- a/driver/MetalSPI.h
++++ b/driver/MetalSPI.h
+@@ -182,11 +182,17 @@ typedef struct {
+ @interface _MTLResource : _MTLObjectWithLabel <MTLResource>
+ @end
+ 
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
++@interface MTLTensorAuxiliaryPlaneDescriptorMap (SPI)
++#else
+ @interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject
++#endif
+ @property (nonatomic, readonly) BOOL isEmpty;
+ @end
+ @interface MTLTensorDescriptor (SPI)
++#if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
+ @property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;
++#endif
+ - (BOOL)validateWithDevice:(id<MTLDevice>)device error:(NSError **)error;
+ - (BOOL)validateWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset error:(NSError **)error;
+ @end
+diff --git a/driver/Pipeline.h b/driver/Pipeline.h
+index 843adf3..9d1651a 100644
+--- a/driver/Pipeline.h
++++ b/driver/Pipeline.h
+@@ -73,8 +73,7 @@ struct KernelFunction {
+                                    tile:(AdrenoFunctionVariant *)tile
+                                   error:(NSString *_Nullable *_Nullable)error;
+ - (nullable AdrenoRenderPipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording;
+-// The same for a pass with a rate map, or whose attachments for these colours have ten bits.
+-- (VkPipeline)pipelineForRates:(bool)rates tenBitColors:(uint8_t)tenBitColors;
++- (VkPipeline)pipelineForRates;                        // the same for a pass with a rate map
+ - (nullable NSString *)refusalForCommands;             // why commands cannot bring it
+ - (uint64_t)addressForCommands;                        // of _forCommands, or zero
+ @end
+diff --git a/driver/Pipeline.mm b/driver/Pipeline.mm
+index 3df19d3..de373a4 100644
+--- a/driver/Pipeline.mm
++++ b/driver/Pipeline.mm
+@@ -6,7 +6,6 @@
+ 
+ #include <algorithm>
+ #include <bit>
+-#include <map>
+ #include <math.h>
+ #include <mutex>
+ 
+@@ -275,8 +274,8 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
+     adreno::Allocation _chosen;                        // with _forCommands
+     std::atomic<bool> _known;                          // to shaders, by its ID
+     shader::CompiledStage _vertexCode;
+-    std::map<uint32_t, VkPipeline> _forPasses;         // see pipelineForRates:tenBitColors:
+-    std::mutex _forPassesLock;
++    VkPipeline _rated;                                 // see pipelineForRates, once one asked for it
++    std::once_flag _ratedOnce;
+ }
+ 
+ - (instancetype)initWithDevice:(AdrenoDevice *)device
+@@ -320,7 +319,7 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
+     if (descriptor.maxVertexAmplificationCount > 2) problem = @"vertices of more than two views are not supported";
+     if (!problem && (!_vertexStage.load(device->_gpu, vertex->_output) || (fragment && !_fragmentStage.load(device->_gpu, fragment->_output)) ||
+                      (object && !_objectStage.load(device->_gpu, object->_output)) ||
+-                     !(_pipeline = [self makePipelineWithVertex:_vertexCode rated:false tenBitColors:0])))
++                     !(_pipeline = [self makePipelineWithVertex:_vertexCode rated:false])))
+         problem = noMemory;
+     if (!problem && meshed) {
+         _mesh = kernelFunction(device->_gpu, _vertexStage, vertex->_compiled);
+@@ -449,10 +448,9 @@ uint32_t disputedStrides(AdrenoDevice *device) {
+ }
+ 
+ // Null without memory for it.
+-- (VkPipeline)makePipelineWithVertex:(const shader::CompiledStage &)vertex rated:(bool)rated tenBitColors:(uint8_t)tenBitColors {
++- (VkPipeline)makePipelineWithVertex:(const shader::CompiledStage &)vertex rated:(bool)rated {
+     MTLRenderPipelineDescriptor *descriptor = _descriptor;
+-    const bool first = !_pipeline;                     // others may draw with it while it gets one more
+-    if (first) _tessellation = vertex.key.tessellation;
++    _tessellation = vertex.key.tessellation;
+ 
+     static constexpr VkShaderStageFlagBits vertexParts[] = {
+         VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+@@ -460,10 +458,10 @@ uint32_t disputedStrides(AdrenoDevice *device) {
+     adreno::ShaderLink links[4];
+     VkPipelineShaderStageCreateInfo stages[4];
+     uint32_t stageCount = 0;
+-    const size_t firstPart = vertex.key.stage == shader::Stage::Mesh;   // whose own code is no part of this
+-    for (size_t part = firstPart; part < _vertexStage.parts(); part++, stageCount++) {
++    const size_t first = vertex.key.stage == shader::Stage::Mesh;       // whose own code is no part of this
++    for (size_t part = first; part < _vertexStage.parts(); part++, stageCount++) {
+         links[stageCount] = _vertexStage.link(part);
+-        stages[stageCount] = stageInfo(links[stageCount], vertexParts[part - firstPart]);
++        stages[stageCount] = stageInfo(links[stageCount], vertexParts[part - first]);
+     }
+     if (_fragmentStage.parts()) {
+         links[stageCount] = _fragmentStage.link(0);
+@@ -472,9 +470,7 @@ uint32_t disputedStrides(AdrenoDevice *device) {
+     }
+ 
+     VertexInput input;
+-    VertexBuffers buffers;
+-    if (!vertexInput(descriptor.vertexDescriptor, vertex, input, buffers)) return VK_NULL_HANDLE;
+-    if (first) _vertexBuffers = buffers;
++    if (!vertexInput(descriptor.vertexDescriptor, vertex, input, _vertexBuffers)) return VK_NULL_HANDLE;
+     const VkPipelineVertexInputDivisorStateCreateInfo divisorState = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO,
+         .vertexBindingDivisorCount = uint32_t(input.divisors.size()),
+@@ -516,7 +512,7 @@ uint32_t disputedStrides(AdrenoDevice *device) {
+     uint32_t colors = 0;
+     for (uint32_t i = 0; i < 8; i++) {
+         MTLRenderPipelineColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
+-        formats[i] = tenBitColors >> i & 1 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : format::info(attachment.pixelFormat).format;
++        formats[i] = format::info(attachment.pixelFormat).format;
+         blend[i] = blendState(attachment);
+         if (formats[i] != VK_FORMAT_UNDEFINED) colors = i + 1;
+     }
+@@ -573,25 +569,17 @@ uint32_t disputedStrides(AdrenoDevice *device) {
+ }
+ 
+ // Fragments that take turns, or that read or write what is kept for their own pixel, stay as large as a pixel. So do all others without
+-// memory for the pipeline. Null without memory for one that the attachments fit.
+-- (VkPipeline)pipelineForRates:(bool)rates tenBitColors:(uint8_t)tenBitColors {
+-    const bool rated = rates && !_ordered;
+-    if (!rated && !tenBitColors) return _pipeline;
+-    VkPipeline made;
+-    {
+-        std::lock_guard lock(_forPassesLock);
+-        VkPipeline &known = _forPasses[uint32_t(rated) << 8 | tenBitColors];
+-        if (!known) known = [self makePipelineWithVertex:_vertexCode rated:rated tenBitColors:tenBitColors];
+-        made = known;
+-    }
+-    return made || !rated ? made : [self pipelineForRates:false tenBitColors:tenBitColors];
++// memory for the pipeline.
++- (VkPipeline)pipelineForRates {
++    std::call_once(_ratedOnce, [&] {
++        if (!_ordered) _rated = [self makePipelineWithVertex:_vertexCode rated:true];
++    });
++    return _rated ?: _pipeline;
+ }
+ 
+ - (void)dealloc {
+     if (_forCommands) adreno::free(_device->_gpu, _chosen);
+-    for (VkPipeline pipeline : {_pipeline, _object.pipeline, _mesh.pipeline, _tile.pipeline})
+-        if (pipeline) vkDestroyPipeline(_device->_gpu->handle, pipeline, nullptr);
+-    for (const auto &[pass, pipeline] : _forPasses)
++    for (VkPipeline pipeline : {_pipeline, _rated, _object.pipeline, _mesh.pipeline, _tile.pipeline})
+         if (pipeline) vkDestroyPipeline(_device->_gpu->handle, pipeline, nullptr);
+ }
+ 
+diff --git a/driver/Plugin.mm b/driver/Plugin.mm
+index 40888e3..4865635 100644
+--- a/driver/Plugin.mm
++++ b/driver/Plugin.mm
+@@ -16,7 +16,9 @@ namespace {
+ // Core Animation asks its settings and not the device whether to compress the surfaces it makes. The display reads the compositor's
+ // compressed; an application's stay in plain rows, which the CPU reads as well.
+ void keepApplicationSurfacesPlain() {
++#ifndef WUJI_4147
+     if (!strcmp(getprogname(), "WindowServer")) return;
++#endif
+     CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+ }
+diff --git a/driver/Recording.h b/driver/Recording.h
+index 2686f60..35b46d0 100644
+--- a/driver/Recording.h
++++ b/driver/Recording.h
+@@ -43,6 +43,10 @@ public:
+     void refuse(SEL method) { fail(NSStringFromSelector(method)); }
+     NSError *_Nullable failure() const { return _failure; }
+     void use(AdrenoResidencySet *set);
++#ifdef WUJI_4147
++    void noteRawWrite(uint64_t address);
++    const std::vector<uint64_t> &rawWrites() const { return _rawWrites; }
++#endif
+ 
+     void waitForEvent(AdrenoEvent *event, uint64_t value);
+     void waitBeforeAll(AdrenoEvent *event, uint64_t value);
+@@ -68,6 +72,9 @@ private:
+     std::vector<Segment> _segments;
+     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
+     std::vector<AdrenoResidencySet *> _residencySets;
++#ifdef WUJI_4147
++    std::vector<uint64_t> _rawWrites;
++#endif
+     NSError *_Nullable _failure = nil;
+     Slice _times = {};                                 // the GPU's, when it starts and when it is done
+     os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;
+diff --git a/driver/Recording.mm b/driver/Recording.mm
+index e3c245e..8a7da70 100644
+--- a/driver/Recording.mm
++++ b/driver/Recording.mm
+@@ -58,6 +58,14 @@ void Recording::use(AdrenoResidencySet *set) {
+     _residencySets.push_back(set);
+     os_unfair_lock_unlock(&_lock);
+ }
++#ifdef WUJI_4147
++void Recording::noteRawWrite(uint64_t address) {
++    if (!address) return;
++    os_unfair_lock_lock(&_lock);
++    if (std::ranges::find(_rawWrites, address) == _rawWrites.end()) _rawWrites.push_back(address);
++    os_unfair_lock_unlock(&_lock);
++}
++#endif
+ 
+ void Recording::waitForEvent(AdrenoEvent *event, uint64_t value) {
+     if (_segments.empty() || _segments.back().commands || !_segments.back().signals.empty()) _segments.emplace_back();
+@@ -133,6 +141,9 @@ Recording::Times Recording::finish(bool ran) {
+     _segments.clear();
+     _updatedFences.clear();
+     _residencySets.clear();
++#ifdef WUJI_4147
++    _rawWrites.clear();
++#endif
+     _times = {};
+     return times;
+ }
+diff --git a/driver/RenderPass.h b/driver/RenderPass.h
+index 84b71bc..994d204 100644
+--- a/driver/RenderPass.h
++++ b/driver/RenderPass.h
+@@ -67,7 +67,6 @@ public:
+     uint32_t width() const { return _width; }
+     uint32_t height() const { return _height; }
+     uint32_t colors() const { return _colors; }
+-    uint8_t tenBitColors() const;                      // the attachments for which a pipeline is another, see AdrenoTexture
+     uint32_t samples() const { return _samples; }
+     uint32_t layers() const { return _layers; }
+     VkExtent2D tile() const { return _tile; }          // as its tile functions see it: the GPU's own are larger
+diff --git a/driver/RenderPass.mm b/driver/RenderPass.mm
+index 28a2ac5..fb7982c 100644
+--- a/driver/RenderPass.mm
++++ b/driver/RenderPass.mm
+@@ -99,11 +99,8 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
+         if (!color.texture) continue;
+         const AdrenoTexture *texture = (AdrenoTexture *)color.texture;
+         const MTLPixelFormat pixelFormat = texture->_shape.pixelFormat;
+-        const AdrenoTexture *resolve = (AdrenoTexture *)color.resolveTexture;
+-        if (resolve && resolves(color.storeAction) && resolve->_tenBit != texture->_tenBit)
+-            return @"samples of eight bits a colour to resolve to a frame of the compositor's, which has ten";
+         if (!(texture->_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) || texture->_aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+-            (texture->_format != format::info(pixelFormat).format && !texture->_tenBit))
++            texture->_format != format::info(pixelFormat).format)
+             return [NSString stringWithFormat:@"pixel format %lu as a colour attachment", pixelFormat];
+         _color[i] = attachment(color);
+         _color[i].clear = clearColor(color.clearColor, pixelFormat);
+@@ -157,13 +154,6 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
+     return nil;
+ }
+ 
+-uint8_t RenderPass::tenBitColors() const {
+-    uint8_t colors = 0;
+-    for (uint32_t i = 0; i < _colors; i++)
+-        if (_color[i].texture && _color[i].texture->_tenBit) colors |= 1 << i;
+-    return colors;
+-}
+-
+ VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {
+     VkFormat formats[8];
+     for (uint32_t i = 0; i < _colors; i++) formats[i] = formatOf(_color[i]);
+diff --git a/driver/ResidencySet.h b/driver/ResidencySet.h
+index 326b889..16b9935 100644
+--- a/driver/ResidencySet.h
++++ b/driver/ResidencySet.h
+@@ -6,10 +6,11 @@ NS_ASSUME_NONNULL_BEGIN
+ 
+ // The driver's own memory is resident for as long as it exists. A surface is only while a submission names it, so what a set is for here
+ // is to name the surfaces that shaders reach without the encoders knowing. Whether they write them it cannot tell, and does not claim: every
+-// reader, and the display, would wait for the newest submission.
++// reader, and the display, would wait for the newest submission. On the 268 bridge nobody waits, but a surface nobody names as written stays
++// stale in the CPU's caches: there MAYWRITE is true for one that has a buffer, or a texture that shaders may write.
+ @interface AdrenoResidencySet : _MTLObjectWithLabel <MTLResidencySet>
+ - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLResidencySetDescriptor *)descriptor;
+-- (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit;
++- (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory, bool mayWrite))visit;
+ @end
+ 
+ NS_ASSUME_NONNULL_END
+diff --git a/driver/ResidencySet.mm b/driver/ResidencySet.mm
+index bea79cc..e39145d 100644
+--- a/driver/ResidencySet.mm
++++ b/driver/ResidencySet.mm
+@@ -6,6 +6,7 @@
+     NSMutableSet<id<MTLAllocation>> *_wanted;
+     NSSet<id<MTLAllocation>> *_committed;
+     NSArray<AdrenoMemory *> *_surfaces;                // of the committed ones, as each submission asks for them
++    NSSet<AdrenoMemory *> *_writable;                  // those of them that shaders may write
+ }
+ 
+ - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLResidencySetDescriptor *)descriptor {
+@@ -42,10 +43,41 @@
+     @synchronized(self) {
+         _committed = [_wanted copy];
+         NSMutableArray<AdrenoMemory *> *surfaces = [NSMutableArray array];
+-        for (id allocation in _committed)
+-            if ([allocation isKindOfClass:AdrenoResource.class] && ((AdrenoResource *)allocation).iosurface)
+-                [surfaces addObject:[_device memoryOfSurface:((AdrenoResource *)allocation).iosurface]];
++#ifdef WUJI_4147
++        NSMutableSet<AdrenoMemory *> *seen = [NSMutableSet set];
++#endif
++        NSMutableSet<AdrenoMemory *> *writable = [NSMutableSet set];
++        for (id allocation in _committed) {
++#ifdef WUJI_4147
++            if (![allocation isKindOfClass:AdrenoResource.class]) continue;
++            AdrenoResource *resource = (AdrenoResource *)allocation;
++            AdrenoMemory *memory = nil;
++            if (resource.iosurface) {
++                memory = [_device memoryOfSurface:resource.iosurface];
++            } else if (resource->_memory && resource->_memory->_bytes) {
++                memory = resource->_memory;
++            } else if ([allocation conformsToProtocol:@protocol(MTLTexture)]) {
++                id<MTLBuffer> backing = ((id<MTLTexture>)allocation).buffer;
++                if ([backing isKindOfClass:AdrenoResource.class] && ((AdrenoResource *)backing)->_memory &&
++                    ((AdrenoResource *)backing)->_memory->_bytes)
++                    memory = ((AdrenoResource *)backing)->_memory;
++            }
++            if (!memory) continue;
++            if (![seen containsObject:memory]) {
++                [seen addObject:memory];
++                [surfaces addObject:memory];
++            }
++            if (![allocation conformsToProtocol:@protocol(MTLTexture)] ||
++                (((id<MTLTexture>)allocation).usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic)))
++                [writable addObject:memory];
++#else
++            if (![allocation isKindOfClass:AdrenoResource.class] || !((AdrenoResource *)allocation).iosurface) continue;
++            AdrenoMemory *memory = [_device memoryOfSurface:((AdrenoResource *)allocation).iosurface];
++            [surfaces addObject:memory];
++#endif
++        }
+         _surfaces = surfaces;
++        _writable = writable;
+     }
+ }
+ - (BOOL)containsAllocation:(id<MTLAllocation>)allocation {
+@@ -71,9 +103,9 @@
+ - (void)requestResidency {}
+ - (void)endResidency {}
+ 
+-- (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit {
++- (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory, bool mayWrite))visit {
+     @synchronized(self) {
+-        for (AdrenoMemory *surface in _surfaces) visit(surface);
++        for (AdrenoMemory *surface in _surfaces) visit(surface, [_writable containsObject:surface]);
+     }
+ }
+ 
+diff --git a/driver/SubmissionVerdict.h b/driver/SubmissionVerdict.h
+new file mode 100644
+index 0000000..620ed24
+--- /dev/null
++++ b/driver/SubmissionVerdict.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Pure C++ verdict helpers shared by driver/Submissions.mm and host adversarial unit tests.
++#pragma once
++#include <cstdint>
++
++namespace wuji {
++
++enum class Verdict : uint8_t { Ok, Refusal, DeviceRemoved, Internal };
++
++// Completion verdict for a submitted work range [first, value].
++// Completed < value always yields DeviceRemoved (never treat Issued as Completed, even on partial refusal).
++// Synchronous refusal skips range query. Empty/inverted range skips query. Monotonic newestFault < first fast-paths Ok.
++template <typename StatusEnum, typename QueryFn>
++Verdict completionVerdict(uint64_t completed, uint64_t newestFault, uint64_t first, uint64_t value,
++                          bool hasRefusal, QueryFn &&query) {
++    if (completed < value) return Verdict::DeviceRemoved;
++    if (hasRefusal) return Verdict::Refusal;
++    if (!first || !value || first > value) return Verdict::Ok;
++    if (newestFault < first) return Verdict::Ok;
++    return query(first, value) == StatusEnum::Issued ? Verdict::Ok : Verdict::Internal;
++}
++
++// Scheduling verdict once range issuance is no longer Pending.
++template <typename StatusEnum>
++Verdict scheduledVerdict(bool hasRefusal, StatusEnum status, bool lost) {
++    if (hasRefusal) return Verdict::Refusal;
++    if (status == StatusEnum::Issued) return Verdict::Ok;
++    return lost ? Verdict::DeviceRemoved : Verdict::Internal;
++}
++
++// Deferred signals from a synchronously refused submission may ONLY fire once completed >= through.
++// If lost while completed < through, keep events unsignaled so cross-queue waiters cannot advance.
++inline bool shouldEmitDeferredSignals(uint64_t completed, uint64_t through) {
++    return completed >= through;
++}
++
++}  // namespace wuji
+diff --git a/driver/Submissions.mm b/driver/Submissions.mm
+index 9c87185..1b58773 100644
+--- a/driver/Submissions.mm
++++ b/driver/Submissions.mm
+@@ -3,13 +3,27 @@
+ #import "ResidencySet.h"
+ #import "Sparse.h"
+ #include "Retirement.h"
++#ifdef WUJI_4147
++#include "SubmissionVerdict.h"
++#endif
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <mach/mach_time.h>
+ 
+ namespace {
+ 
+ NSError *gpuIsGone() { return commandBufferError(MTLCommandBufferErrorDeviceRemoved, @"The GPU is gone"); }
++#ifdef WUJI_4147
++bool cleanResidencyNoCopy() {
++    static const bool enabled = [] {
++        const char *v = getenv("WUJI_RESIDENCY_NOCOPY_CLEAN");
++        return !v || strcmp(v, "0") != 0;
++    }();
++    return enabled;
++}
++#endif
+ 
+ struct QueueTimeline {
+     adreno::Device *gpu;
+@@ -24,17 +38,48 @@ struct QueueTimeline {
+ 
+ struct Submitted {
+     uint64_t first, value;                             // the queue's values of its first and its last job
+-    id<AdrenoWork> work;
++    id<AdrenoWork> _Nullable work;
+     NSError *_Nullable refusal;                        // of the kernel's
++#ifdef WUJI_4147
++    std::vector<adreno::EventPoint> deferredSignals;
++    id<AdrenoWork> _Nullable signalKeeper;
++#endif
+ 
+     void finish(const QueueTimeline &timeline) {
+         @autoreleasepool {
++#ifdef WUJI_4147
++            const uint64_t done = timeline.completed();
++            if (!deferredSignals.empty()) {
++                if (wuji::shouldEmitDeferredSignals(done, value)) {
++                    for (const adreno::EventPoint &point : deferredSignals)
++                        adreno::signal(timeline.gpu, point.event, point.value);
++                }
++                deferredSignals.clear();
++            }
++            signalKeeper = nil;
++            if (!work) return;
++            const uint64_t handle = adreno::queueHandle(timeline.queue);
++            const auto verdict = wuji::completionVerdict<adreno::IssueStatus>(
++                done, adreno::newestFault(timeline.queue), first, value, refusal != nil,
++                [&](uint64_t lo, uint64_t hi) { return adreno::issuedRange(handle, lo, hi, false); });
++            NSError *error = nil;
++            switch (verdict) {
++            case wuji::Verdict::Ok: break;
++            case wuji::Verdict::Refusal: error = refusal; break;
++            case wuji::Verdict::DeviceRemoved: error = gpuIsGone(); break;
++            case wuji::Verdict::Internal:
++                error = commandBufferError(MTLCommandBufferErrorInternal, @"The GPU hung or faulted in this command buffer");
++                break;
++            }
++            [work finishWithError:error];
++#else
+             NSError *error = refusal;
+             const uint64_t fault = adreno::newestFault(timeline.queue);
+             if (!error && timeline.completed() < value) error = gpuIsGone();
+             else if (!error && fault >= first && fault <= value)
+                 error = commandBufferError(MTLCommandBufferErrorInternal, @"The GPU hung or faulted in this command buffer");
+             [work finishWithError:error];
++#endif
+         }
+     }
+ };
+@@ -62,6 +107,9 @@ struct Submissions::State {
+     std::shared_ptr<QueueRetirement> retirement;
+     uint64_t submitted;                                // the value of the last job
+     NSMutableSet<AdrenoResidencySet *> *residencySets;
++#ifdef WUJI_4147
++    dispatch_queue_t scheduled = nullptr;
++#endif
+     std::shared_ptr<Calls> calls;                      // null until there is one
+ };
+ 
+@@ -70,6 +118,10 @@ struct Submissions::Batch {
+     std::vector<adreno::SurfaceUse> surfaces;
+     std::vector<adreno::EventPoint> waits, signals;
+     std::vector<Submitted> finished;                   // work whose last commands these are
++#ifdef WUJI_4147
++    std::vector<uint64_t> rawWrites;
++    id<AdrenoWork> _Nullable signalKeeper = nil;
++#endif
+ };
+ 
+ Submissions::Submissions(std::unique_ptr<State> state) : _state(std::move(state)) {}
+@@ -96,16 +148,23 @@ std::shared_ptr<Submissions> Submissions::make(AdrenoDevice *device) {
+ 
+ Submissions::~Submissions() { _state->retirement->stop(); }
+ 
+-// Each surface once.
++// Each once.
+ void Submissions::nameSurfaces(Recording &recording, std::vector<adreno::SurfaceUse> &uses) {
+-    const auto name = [&](AdrenoMemory *memory, bool written) {
+-        if (!memory->_surface) return;
++    const auto name = [&](AdrenoMemory *memory, bool written, bool fromResidency) {
++        if (!memory->_surface) {
++#ifdef WUJI_4147
++            // Clean GPU-written client pages (including residency-set-only writable buffers; proven read-only weights are skipped in the bridge).
++            if (!memory->_bytes || !written || (fromResidency && !cleanResidencyNoCopy())) return;
++#else
++            return;
++#endif
++        }
+         const auto known = std::ranges::find(uses, memory->_allocation.memory, &adreno::SurfaceUse::surface);
+         if (known == uses.end()) uses.push_back({memory->_allocation.memory, written});
+         else known->written |= written;
+     };
+-    recording.hazards.forEach(name);
+-    const auto nameResident = [&](AdrenoMemory *memory) { name(memory, false); };
++    recording.hazards.forEach([&](AdrenoMemory *memory, bool written) { name(memory, written, false); });
++    const auto nameResident = [&](AdrenoMemory *memory, bool mayWrite) { name(memory, mayWrite, true); };
+     for (AdrenoResidencySet *set : recording.residencySets()) [set forEachSurface:nameResident];
+     @synchronized(_state->residencySets) {
+         for (AdrenoResidencySet *set in _state->residencySets) [set forEachSurface:nameResident];
+@@ -116,24 +175,88 @@ NSError *Submissions::submit(Batch &batch, uint64_t start) {
+     State &state = *_state;
+     adreno::Device *gpu = state.device->_gpu;
+     const uint64_t first = state.submitted + 1;
++#ifdef WUJI_4147
++    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals, batch.rawWrites);
++    const uint64_t through = value ? value : std::max(state.submitted, adreno::lastAccepted(state.queue));
++#else
+     const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
++#endif
+     NSError *refusal = nil;
+     if (!value) {
+         refusal = adreno::lost(gpu) ? gpuIsGone() : commandBufferError(MTLCommandBufferErrorNotPermitted, @"The GPU did not take the work");
+         logRefusal(refusal.localizedDescription);
++#ifndef WUJI_4147
+         for (const adreno::EventPoint &point : batch.signals) adreno::signal(gpu, point.event, point.value);
++#endif
+     }
+     for (Submitted &one : batch.finished) {
+         if (!one.first) one.first = first;
++#ifdef WUJI_4147
++        one.value = through;
++#else
+         one.value = value;
++#endif
+         one.refusal = refusal;
++#ifdef WUJI_4147
++        // A present handler may hand the frame to the DPU. The DPU can only see fences already on the ring.
++        const uint64_t handle = adreno::queueHandle(state.queue);
++        const adreno::IssueStatus status =
++            (!refusal && one.first && one.value && one.first <= one.value)
++                ? adreno::issuedRange(handle, one.first, one.value, false)
++                : adreno::IssueStatus::Issued;
++        const bool pending = !refusal && status == adreno::IssueStatus::Pending;
++        if (pending && !state.scheduled)
++            state.scheduled = dispatch_queue_create("Metal pending submissions", DISPATCH_QUEUE_SERIAL);
++        const auto scheduleError = [gpu, refusal](adreno::IssueStatus s) -> NSError * {
++            switch (wuji::scheduledVerdict(refusal != nil, s, adreno::lost(gpu))) {
++            case wuji::Verdict::Ok: return nil;
++            case wuji::Verdict::Refusal: return refusal;
++            case wuji::Verdict::DeviceRemoved: return gpuIsGone();
++            case wuji::Verdict::Internal:
++                return commandBufferError(MTLCommandBufferErrorInternal, @"The GPU submission failed");
++            }
++            return nil;
++        };
++        if (state.scheduled) {
++            id<AdrenoWork> work = one.work;
++            const uint64_t rangeFirst = one.first, rangeLast = one.value;
++            dispatch_async(state.scheduled, ^{
++                const adreno::IssueStatus finalStatus = pending ? adreno::issuedRange(handle, rangeFirst, rangeLast, true) : status;
++                [work wasSubmittedAs:value since:start error:scheduleError(finalStatus)];
++            });
++            continue;
++        }
++        [one.work wasSubmittedAs:value since:start error:scheduleError(status)];
++#else
+         [one.work wasSubmittedAs:value since:start error:refusal];
++#endif
+     }
++#ifdef WUJI_4147
++    if (!value && !batch.signals.empty()) {
++        if (!batch.finished.empty()) {
++            batch.finished.back().deferredSignals = std::move(batch.signals);
++            batch.finished.back().signalKeeper = batch.signalKeeper;
++        } else {
++            batch.finished.push_back(Submitted{
++                .first = 0,
++                .value = through,
++                .work = nil,
++                .refusal = nil,
++                .deferredSignals = std::move(batch.signals),
++                .signalKeeper = batch.signalKeeper,
++            });
++        }
++    }
++#endif
+     state.retirement->push(std::move(batch.finished));
+     if (!value)                                        // which no completed value will tell anyone of
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = state.retirement] { retirement->finishDone(); });
+     batch = {};
++#ifdef WUJI_4147
++    state.submitted = through;
++#else
+     if (value) state.submitted = value;
++#endif
+     return refusal;
+ }
+ 
+@@ -190,11 +313,20 @@ void Submissions::submit(const id<AdrenoWork> __unsafe_unretained *works, NSUInt
+                 else submit(batch, start);
+             }
+             if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
+-            if (named != recording) nameSurfaces(*recording, batch.surfaces);
++            if (named != recording) {
++                nameSurfaces(*recording, batch.surfaces);
++#ifdef WUJI_4147
++                for (uint64_t addr : recording->rawWrites())
++                    if (std::ranges::find(batch.rawWrites, addr) == batch.rawWrites.end()) batch.rawWrites.push_back(addr);
++#endif
++            }
+             named = recording;
+             if (segment->commands && !failure) batch.commands.push_back(segment->commands);
+             batch.waits.insert(batch.waits.end(), segment->waits.begin(), segment->waits.end());
+             batch.signals.insert(batch.signals.end(), segment->signals.begin(), segment->signals.end());
++#ifdef WUJI_4147
++            if (!segment->signals.empty()) batch.signalKeeper = work;
++#endif
+             const bool last = p + 1 == parts.size();
+             if (last) batch.finished.push_back({.first = first, .work = work});
+             if (segment->signals.empty()) continue;
+diff --git a/driver/Texture+Bytes.mm b/driver/Texture+Bytes.mm
+index 84a28dd..735671c 100644
+--- a/driver/Texture+Bytes.mm
++++ b/driver/Texture+Bytes.mm
+@@ -3,22 +3,6 @@
+ #import "Buffer.h"
+ #import "Texture.h"
+ 
+-#include <vector>
+-
+-namespace {
+-
+-// A texel of the compositor's frames, red in the lowest bits, and the BGRA8 one that a client has for it.
+-uint32_t eightBit(uint32_t texel) {
+-    const auto channel = [&](int shift) { return ((texel >> shift & 1023) * 255 + 511) / 1023; };
+-    return (texel >> 30) * 85 << 24 | channel(0) << 16 | channel(10) << 8 | channel(20);
+-}
+-uint32_t tenBit(uint32_t texel) {
+-    const auto channel = [&](int shift) { return ((texel >> shift & 255) * 1023 + 127) / 255; };
+-    return ((texel >> 24) * 3 + 127) / 255 << 30 | channel(0) << 20 | channel(8) << 10 | channel(16);
+-}
+-
+-}  // namespace
+-
+ @implementation AdrenoTexture (Bytes)
+ 
+ - (void)copy:(char *)bytes
+@@ -43,25 +27,6 @@ uint32_t tenBit(uint32_t texel) {
+         }
+         return;
+     }
+-    if (_tenBit) {                                     // two dimensions, one level
+-        std::vector<uint32_t> texels(region.size.width * rows);
+-        const auto forEach = [&](auto &&convert) {
+-            for (NSUInteger y = 0; y < rows; y++)
+-                for (NSUInteger x = 0; x < region.size.width; x++)
+-                    convert(texels[y * region.size.width + x], bytes + y * bytesPerRow + x * sizeof(uint32_t));
+-        };
+-        if (toTexture) forEach([](uint32_t &texel, const char *word) { memcpy(&texel, word, sizeof texel), texel = tenBit(texel); });
+-        [self move:reinterpret_cast<char *>(texels.data())
+-                       as:info
+-              bytesPerRow:rowBytes
+-            bytesPerImage:rowBytes * rows
+-                   region:region
+-                    level:level
+-                    slice:slice
+-                toTexture:toTexture];
+-        if (!toTexture) forEach([](uint32_t texel, char *word) { texel = eightBit(texel), memcpy(word, &texel, sizeof texel); });
+-        return;
+-    }
+     if (!coded) return [self move:bytes as:info bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage region:region level:level slice:slice toTexture:toTexture];
+ 
+     // The image holds the colours that the codes are for.
+diff --git a/driver/Texture.h b/driver/Texture.h
+index 57ce205..cc7f642 100644
+--- a/driver/Texture.h
++++ b/driver/Texture.h
+@@ -41,7 +41,6 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *);  // of the buffer that a
+     NSUInteger _firstLevel, _firstSlice;               // in the image
+     char *_Nullable _rows;                             // the texels, where the CPU has them in rows of _bytesPerRow
+     NSUInteger _bytesPerRow;
+-    bool _tenBit;                                      // a compressed '&BGA' surface: _format has more bits than the pixel format says
+     bool _hostTransfer;                                // the CPU can reach the texels of _image
+     bool _shadersWrite;                                // through slots of their own; else such writes are lost
+     bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:
+diff --git a/driver/Texture.mm b/driver/Texture.mm
+index 21e5c7c..89f85af 100644
+--- a/driver/Texture.mm
++++ b/driver/Texture.mm
+@@ -77,6 +77,10 @@ bool isFullRange(IOSurfaceRef surface) {
+ }
+ 
+ SurfacePixels pixelsOf(IOSurfaceRef surface, NSUInteger plane) {
++#ifdef WUJI_4147
++    // The 268 display consumes plain rows. Never reinterpret compression metadata as pixels.
++    if (IOSurfaceGetPlaneCount(surface) && IOSurfaceGetCompressionTypeOfPlane(surface, plane)) return {};
++#endif
+     return surfacePixels({
+         .offset = IOSurfaceGetOffsetOfPlane(surface, plane),
+         .width = IOSurfaceGetWidthOfPlane(surface, plane),
+@@ -96,16 +100,10 @@ adreno::CodedRows::Layout layoutOf(const format::Coded &coded) {
+     return coded.codes == format::Codes::ExtendedWords ? Layout::Words : Layout::Planes;
+ }
+ 
+-// What a compressed '&BGA' surface holds, see SurfacePixels.h. There is no such format with sRGB's curve.
+-constexpr VkFormat tenBitFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+-bool isTenBit(MTLPixelFormat pixelFormat, IOSurfaceRef surface) {
+-    return pixelFormat == MTLPixelFormatBGRA8Unorm && IOSurfaceGetPixelFormat(surface) == '&BGA';
+-}
+-
+ // Compressed, the pixels lie in the GPU's order of channels and not the surface's, so only the surface's own format shows them right.
+ bool isOwnFormat(VkFormat format, IOSurfaceRef surface) {
+     switch (IOSurfaceGetPixelFormat(surface)) {
+-    case '&BGA': return format == tenBitFormat;
++    case '&BGA': return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+     case '&w3r': return format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+     default: return false;
+     }
+@@ -220,7 +218,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
+         .pPlaneLayouts = layout,
+     };
+     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
+-    VkFormat twins[] = {_format, twin == _shape.pixelFormat || _tenBit ? _format : format::info(twin).format};
++    VkFormat twins[] = {_format, twin == _shape.pixelFormat ? _format : format::info(twin).format};
+     // Atomic operations of 64 bits take such texels, but not compressed; Turnip knows them by this format.
+     if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) twins[1] = VK_FORMAT_R64_UINT;
+     const VkImageFormatListCreateInfo list = {
+@@ -403,12 +401,12 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
+     TextureShape shape = shapeOf(descriptor);
+     const format::Coded *coded = format::coded(shape.pixelFormat);
+     const format::Info &info = format::info(shape.pixelFormat);
+-    const bool compressed = pixels.flagsBytesPerRow, tenBit = compressed && isTenBit(shape.pixelFormat, ref);
+-    const VkFormat format = coded ? coded->format : tenBit ? tenBitFormat : info.format;
+-    const bool drawn = coded && format != info.format && (shape.usage & written);     // as colours, see showColorsOf:second:
++    const VkFormat format = coded ? coded->format : info.format;
++    const bool drawn = format != info.format && (shape.usage & written);              // as colours, see showColorsOf:second:
+     const NSUInteger texelBytes = coded ? coded->texelBytes : info.blockBytes, texelsPerBlock = coded ? 1 : info.blockWidth;
+     const bool flat = shape.type == MTLTextureType2D || (shape.type == MTLTextureType2DArray && shape.layers == 1);
+     const NSUInteger rowBytes = (shape.width + texelsPerBlock - 1) / texelsPerBlock * texelBytes;
++    const bool compressed = pixels.flagsBytesPerRow;
+     const bool fits = compressed ? shape.width == IOSurfaceGetWidthOfPlane(ref, plane) && shape.height == IOSurfaceGetHeightOfPlane(ref, plane) &&
+                                        isOwnFormat(format, ref)
+                                  : pixels.bytesPerRow >= rowBytes && room >= pixels.bytesPerRow * (shape.height - 1) + rowBytes;
+@@ -436,7 +434,6 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
+     _bytesPerRow = pixels.bytesPerRow;
+     _bufferOffset = pixels.offset;
+     _compressed = compressed;
+-    _tenBit = tenBit;
+     if (char *contents = static_cast<char *>(surface->_allocation.contents); contents && !compressed) _rows = contents + pixels.offset;
+     if (drawn) return [self showColorsOf:*coded second:second] ? self : nil;
+     if (coded) {
+@@ -652,7 +649,6 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
+     _bytesPerRow = parent->_bytesPerRow;
+     _texelBytes = parent->_texelBytes;
+     _compressed = parent->_compressed;
+-    if ((_tenBit = parent->_tenBit && shape.pixelFormat == parent->_shape.pixelFormat)) _format = parent->_format;
+     _hostTransfer = parent->_hostTransfer;
+     _sparse = parent->_sparse;
+     const format::Coded *coded = parent->_codes ? format::coded(shape.pixelFormat) : nullptr;
+diff --git a/driver/Transfers.mm b/driver/Transfers.mm
+index e933db8..52f79bc 100644
+--- a/driver/Transfers.mm
++++ b/driver/Transfers.mm
+@@ -13,15 +13,6 @@ VkExtent3D extent(MTLSize size) { return {uint32_t(size.width), uint32_t(size.he
+ // Whether texels can be moved in and out as they are.
+ bool isPlain(AdrenoTexture *texture) { return texture->_image && texture->_format == format::info(texture->_shape.pixelFormat).format; }
+ 
+-// Whether a copy of texels from one to the other is one of their bytes. The compositor's frames have others than their pixel format says, and
+-// are converted, but between two of them.
+-bool converts(AdrenoTexture *source, AdrenoTexture *destination) { return source->_tenBit != destination->_tenBit; }
+-bool canCopy(AdrenoTexture *source, AdrenoTexture *destination) {
+-    const auto isWhole = [](AdrenoTexture *one) { return isPlain(one) || one->_tenBit; };
+-    return isWhole(source) && isWhole(destination) &&
+-           (!converts(source, destination) || source->_shape.pixelFormat == destination->_shape.pixelFormat);
+-}
+-
+ // The part of a texture that a copy with OPTIONS moves, and the bytes of its texels or blocks.
+ struct Part {
+     VkImageAspectFlags aspects;
+@@ -49,16 +40,6 @@ Texels texelsOf(const Transfers::Place &place, MTLSize size) {
+     return {(AdrenoBuffer *)texture.buffer, texture.bufferOffset + place.origin.x * texelBytes, size.width * texelBytes};
+ }
+ 
+-// SIZE texels in the pixel format of TEXTURE, a frame of the compositor's: rows of a buffer pass through it, as a copy of bytes converts none.
+-AdrenoTexture *_Nullable eightBitTexels(AdrenoTexture *texture, MTLSize size) {
+-    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:texture->_shape.pixelFormat
+-                                                                                          width:size.width
+-                                                                                         height:size.height
+-                                                                                      mipmapped:NO];
+-    descriptor.storageMode = MTLStorageModePrivate;
+-    return [[AdrenoTexture alloc] initWithDevice:texture->_device descriptor:descriptor];
+-}
+-
+ // Describes a copy between PLACE and ROWS; false when rows have no such layout.
+ bool describe(const Transfers::Place &place, const Transfers::Rows &rows, MTLSize size, MTLBlitOption options, VkBufferImageCopy *region) {
+     if (!isPlain(place.texture)) return false;
+@@ -132,12 +113,6 @@ bool Transfers::copy(const Rows &source, const Place &destination, MTLSize size,
+         copy(source.buffer, source.offset, texels.buffer, texels.offset, texels.bytes);
+         return true;
+     }
+-    if (destination.texture->_tenBit) {
+-        AdrenoTexture *texels = eightBitTexels(destination.texture, size);
+-        if (!texels || !copy(source, {texels, 0, 0, {}}, size, options)) return false;
+-        _recording.hazards.beginScope();
+-        return copy({texels, 0, 0, {}}, destination, size);
+-    }
+     VkBufferImageCopy region;
+     if (!describe(destination, source, size, options, &region)) return false;
+     order(source.buffer, destination.texture);
+@@ -149,12 +124,6 @@ bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size,
+         copy(texels.buffer, texels.offset, destination.buffer, destination.offset, texels.bytes);
+         return true;
+     }
+-    if (source.texture->_tenBit) {
+-        AdrenoTexture *texels = eightBitTexels(source.texture, size);
+-        if (!texels || !copy(source, {texels, 0, 0, {}}, size)) return false;
+-        _recording.hazards.beginScope();
+-        return copy({texels, 0, 0, {}}, destination, size, options);
+-    }
+     VkBufferImageCopy region;
+     if (!describe(source, destination, size, options, &region)) return false;
+     order(source.texture, destination.buffer);
+@@ -164,23 +133,11 @@ bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size,
+ 
+ void Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination, const std::vector<VkImageCopy> &regions) {
+     order(source, destination);
+-    if (converts(source, destination)) {
+-        for (const VkImageCopy &one : regions) {
+-            const auto corner = [&](VkOffset3D at) {
+-                return VkOffset3D{at.x + int32_t(one.extent.width), at.y + int32_t(one.extent.height), at.z + int32_t(one.extent.depth)};
+-            };
+-            const VkImageBlit region = {one.srcSubresource, {one.srcOffset, corner(one.srcOffset)},
+-                                        one.dstSubresource, {one.dstOffset, corner(one.dstOffset)}};
+-            vkCmdBlitImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL, 1,
+-                           &region, VK_FILTER_NEAREST);
+-        }
+-        return;
+-    }
+     vkCmdCopyImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL,
+                    uint32_t(regions.size()), regions.data());
+ }
+ bool Transfers::copy(const Place &source, const Place &destination, MTLSize size) {
+-    if (!canCopy(source.texture, destination.texture)) return false;
++    if (!isPlain(source.texture) || !isPlain(destination.texture)) return false;
+     copy(source.texture, destination.texture, {{
+         [source.texture layersOfLevel:source.level slice:source.slice count:1], offset(source.origin),
+         [destination.texture layersOfLevel:destination.level slice:destination.slice count:1], offset(destination.origin), extent(size),
+@@ -188,7 +145,7 @@ bool Transfers::copy(const Place &source, const Place &destination, MTLSize size
+     return true;
+ }
+ bool Transfers::copy(const Place &source, const Place &destination, NSUInteger slices, NSUInteger levels) {
+-    if (!canCopy(source.texture, destination.texture)) return false;
++    if (!isPlain(source.texture) || !isPlain(destination.texture)) return false;
+     std::vector<VkImageCopy> regions;
+     for (NSUInteger i = 0; i < levels; i++)
+         regions.push_back({
+diff --git a/driver/Upkeep.mm b/driver/Upkeep.mm
+index dcf0374..d7407ed 100644
+--- a/driver/Upkeep.mm
++++ b/driver/Upkeep.mm
+@@ -2,6 +2,7 @@
+ #import "Upkeep.h"
+ 
+ #include <algorithm>
++#include <iterator>
+ #include <os/lock.h>
+ 
+ namespace {
+diff --git a/driver/metal4/CommandBuffer4.mm b/driver/metal4/CommandBuffer4.mm
+index badd042..4d9022f 100644
+--- a/driver/metal4/CommandBuffer4.mm
++++ b/driver/metal4/CommandBuffer4.mm
+@@ -103,6 +103,54 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
+     _recorded->recording->upkeep.retain(heap->_entries);
+     adreno::writeTimestamp(_recorded->recording->commands(), [heap addressOf:index], true);
+ }
++#ifdef WUJI_4147
++- (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
++                 withRange:(NSRange)range
++                 intoRange:(MTL4BufferRange)buffer
++                  resource:(AdrenoBuffer *_Nullable)resource
++                 waitFence:(id<MTLFence>)waited
++               updateFence:(id<MTLFence>)updated
++                       for:(SEL)method __attribute__((objc_direct)) {
++    AdrenoCounterHeap *heap = (AdrenoCounterHeap *)counterHeap;
++    Recording &recording = *_recorded->recording;
++    if (!heap || ![heap has:range] || buffer.bufferAddress % _device.limits->minConstantBufferAlignmentBytes ||
++        range.length > buffer.length / sizeof(MTL4TimestampHeapEntry))
++        return [self refuse:method];
++    recording.hazards.beginEncoder();
++    if (waited) recording.waitForFence((AdrenoFence *)waited, bit(UnitCompute));
++    if (resource) {
++        recording.upkeep.retain(resource);
++        recording.hazards.access(resource->_memory, 0, bit(UnitCompute));
++    } else if (range.length) {
++        recording.noteRawWrite(buffer.bufferAddress);
++    }
++    [heap resolve:range to:buffer.bufferAddress in:recording];
++    if (updated) recording.updateFence((AdrenoFence *)updated, bit(UnitCompute));
++}
++- (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
++                 withRange:(NSRange)range
++                intoBuffer:(MTL4BufferRange)buffer
++                 waitFence:(id<MTLFence>)waited
++               updateFence:(id<MTLFence>)updated {
++    [self resolveCounterHeap:counterHeap withRange:range intoRange:buffer resource:nil waitFence:waited updateFence:updated for:_cmd];
++}
++- (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
++                 withRange:(NSRange)range
++                intoBuffer:(id<MTLBuffer>)buffer
++                  atOffset:(NSUInteger)offset
++                 waitFence:(id<MTLFence>)waited
++               updateFence:(id<MTLFence>)updated {
++    if (!buffer || offset > buffer.length) return [self refuse:_cmd];
++    const MTL4BufferRange destination = {buffer.gpuAddress + offset, buffer.length - offset};
++    [self resolveCounterHeap:counterHeap
++                   withRange:range
++                   intoRange:destination
++                    resource:(AdrenoBuffer *)buffer
++                   waitFence:waited
++                 updateFence:updated
++                         for:_cmd];
++}
++#else
+ - (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
+                  withRange:(NSRange)range
+                 intoBuffer:(MTL4BufferRange)buffer
+@@ -128,6 +176,7 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
+     const MTL4BufferRange destination = {buffer.gpuAddress + offset, buffer.length - offset};
+     [self resolveCounterHeap:counterHeap withRange:range intoBuffer:destination waitFence:waited updateFence:updated];
+ }
++#endif
+ 
+ REFUSED_OBJECT(sampledComputeCommandEncoder:(MTL4SampledProgram *)programs capacity:(NSUInteger)capacity)
+ REFUSED_OBJECT(sampledRenderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor programInfoBuffer:(MTL4SampledProgram *)programs
+diff --git a/mesa/0060-nir-skip-empty-read-mask.patch b/mesa/0060-nir-skip-empty-read-mask.patch
+new file mode 100644
+index 0000000..8f13af0
+--- /dev/null
++++ b/mesa/0060-nir-skip-empty-read-mask.patch
+@@ -0,0 +1,11 @@
++--- a/src/compiler/nir/nir_deref.c
+++++ b/src/compiler/nir/nir_deref.c
++@@ -1352,6 +1352,8 @@
++    nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
++    nir_component_mask_t read_mask =
++       nir_def_components_read(&load->def);
+++   if (!read_mask)
+++      return false;
++ 
++    /* LLVM loves take advantage of the fact that vec3s in OpenCL are
++     * vec4-aligned and so it can just read/write them as vec4s.  This
+diff --git a/mesa/0060-nir-skip-empty-read-mask.patch.license b/mesa/0060-nir-skip-empty-read-mask.patch.license
+new file mode 100644
+index 0000000..59d7f40
+--- /dev/null
++++ b/mesa/0060-nir-skip-empty-read-mask.patch.license
+@@ -0,0 +1 @@
++SPDX-License-Identifier: MIT
+diff --git a/mesa/series b/mesa/series
+index 3af04bb..7497698 100644
+--- a/mesa/series
++++ b/mesa/series
+@@ -55,6 +55,7 @@
+ 0057-tu-Skip-the-copy-for-empty-shader-binaries.patch
+ 0058-nir-copy_prop_vars-Free-the-copies-of-a-branch-with-.patch
+ 0059-nir-copy_prop_vars-Clone-only-what-a-write-can-reach.patch
++0060-nir-skip-empty-read-mask.patch
+ 0060-nir-search-Keep-the-known-low-zero-bits-when-an-inst.patch
+ 0061-nir-range_analysis-Stop-at-phis-whose-result-is-know.patch
+ 0062-ir3-spill-Set-the-flags-of-values-within-a-live-in.patch
+diff --git a/shader_abi.h b/shader_abi.h
+index 8a0c004..e6955de 100644
+--- a/shader_abi.h
++++ b/shader_abi.h
+@@ -12,7 +12,7 @@
+ namespace shader {
+ 
+ // The GPU that shaders are compiled for. The backend opens no other.
+-constexpr uint32_t chipID = 0x44050001;                // SM8750's Adreno 830
++constexpr uint32_t chipID = 0x44050a31;                // SM8850 Adreno 840 (three slices)
+ constexpr uint64_t ucheTrapBase = 0x1fffffffff000;
+ 
+ // What Metal's compiler service hands the plug-in: serialized bitcode (bit 8) of this version, in which it has already written the

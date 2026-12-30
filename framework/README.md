@@ -12,7 +12,8 @@ framework/fetch-sources.sh
 | 目录 | 来源 | 我的补丁 |
 |---|---|---|
 | `UniXNU` | UniXNU/UniXNU `46e7331` | `patches/UniXNU`，里面的 `kits/XnuPrelink` 另有一个补丁 |
-| `UniXNU-adreno` | 同上，`drivers/AdrenoMetal` 停在 `bfb49d4` | `patches/UniXNU-adreno`、`patches/AdrenoMetal`，编图形插件用 |
+| `UniXNU-adreno` | 同上，`drivers/AdrenoMetal` 停在 `bfb49d4` | `patches/UniXNU-adreno`、`patches/AdrenoMetal`，保留旧版图形插件源码 |
+| `TurnipMetal` | yzddmr6/TurnipMetal v1.1.0 | `patches/TurnipMetal`，适配 Adreno 840 |
 | `GopFramebuffer` | UniXNU/GopFramebuffer `f39d82b` | `patches/GopFramebuffer`，内屏的显示驱动，编内核时代替 `UniXNU` 自带的那一份 |
 | `uefi-wuji` | ixame/wuji `acca938` | `patches/uefi-wuji` |
 | `UniXNU-wuji` | [yishisanren/wuji](https://github.com/yishisanren/wuji) | 已经在代码里 |
@@ -21,6 +22,12 @@ framework/fetch-sources.sh
 完整的提交号在 `sources.lock` 里。已经有的目录不会重复下载，想重来就先把那个目录移走。
 
 `qcom_iris` 是 GPL-2.0-only，所以没有放进仓库，由脚本下载。
+
+## Adreno 840
+
+图形后端和着色器编译器使用同一份 Mesa。源码版本见 `TurnipMetal/pins/mesa.lock.toml` 和 `TurnipMetal/pins/metal-compiler.lock.toml`。编译适配版时定义 `WUJI_4147`，系统加载的插件还要给 `Plugin.mm` 和 `Compiler.mm` 定义 `WUJI_268_DEFAULT`，把 `TurnipMetalDevice` 映射为 `NativeAdrenoMetalDevice`。
+
+两个插件放在同一目录。系统加载 `NativeAdrenoMetal.bundle` 后，会从 `TurnipMetal.bundle/Contents/Resources` 读取 `compiler.identity` 并加载 `libAdrenoCompiler.dylib`。旧路径下的 `libvulkan_freedreno.dylib` 只用来覆盖旧文件，源码见 [libvulkan_freedreno_stub.c](libvulkan_freedreno_stub.c)。
 
 ## 要自己生成的文件
 
@@ -81,5 +88,5 @@ sha256sum auto-daily.bin
 | 类别 | 包含哪些文件 | 说明 |
 |---|---|---|
 | **能逐字节重编** | `uefi/SILICIUM_UEFI.fd`（b0）、`uefi/menu.fd`、`kernel/auto-daily.bin`、`kernel/bootshim.bin`、`kernel/hardware.dtb`、`tools/pinfile`、`tools/wuji-unpin`，以及脚本、配置与许可文本 | 已按公开源码与文档步骤重编并核对逐字节一致。`kernel/root-policies.bin` 的组装逻辑已逐字节复核，但它依赖的 6 份签名策略输入来自苹果系统镜像、不随仓库公开，自编时须按本文从官方系统镜像生成 |
-| **只有构建回执** | `kernel/kernel-base.macho`（`1563b28a2c`，公开源码中仅 `WujiGpu.c` 第 4196 行注释改一词，编译结果不受影响）、`kernel/Wuji{Wifi,Video,Bluetooth}.a` 及随包 `sources/wuji-gpl-source.tar.xz`、`WujiTouch`（`ee0d3c5`，与 `userland/WujiTouch`、`userland/OPDInputMethod` 产品源码一致，仅主机测试 `hid_send_test.swift` 改测试变量名）、`apfs_boot_util`、`bluetoothd.diff`、四份 `skeleton/*.dbr`、`NativeAdrenoMetal.bundle`、`unixnu-wpa_supplicant`、`opd-colorspace`、`opd-unlockd`、`OPDUnlockPlugin`、`ShengAudio`、`wuji-alsd`、`wuji-cell-mark`、`wuji-curtain`、`wuji-rotated`、`BlueTool`、`QcaBTType0.dylib` | 有对应公开源码与构建记录，尚未在独立环境做同字节重编验证；GPL 源码归档内的 `SHA256SUMS` 与三个 `.a` 摘要一致。九宫格引擎与词库由独立数据包按清单单独装载，不在 `gpuaddon.bin` 内 |
+| **只有构建回执** | `kernel/kernel-base.macho`（`54f6b3ed4a`）、`kernel/WujiSleep.a`、`kernel/Wuji{Wifi,Video,Bluetooth}.a` 及随包 `sources/wuji-gpl-source.tar.xz`、`WujiTouch`（`ee0d3c5`，与 `userland/WujiTouch`、`userland/OPDInputMethod` 产品源码一致，仅主机测试 `hid_send_test.swift` 改测试变量名）、`apfs_boot_util`、`bluetoothd.diff`、四份 `skeleton/*.dbr`、`NativeAdrenoMetal.bundle`、`TurnipMetal.bundle`、`unixnu-wpa_supplicant`、`opd-colorspace`、`opd-unlockd`、`OPDUnlockPlugin`、`ShengAudio`、`wuji-alsd`、`wuji-cell-mark`、`wuji-curtain`、`wuji-rotated`、`BlueTool`、`QcaBTType0.dylib` | 有对应公开源码与构建记录，尚未在独立环境做同字节重编验证；GPL 源码归档内的 `SHA256SUMS` 与三个 `.a` 摘要一致。九宫格引擎与词库由独立数据包按清单单独装载，不在 `gpuaddon.bin` 内 |
 | **只存制品（8 件）** | `Rotate Screen.app` 的 `rotate.icns`（仅有 SVG），以及 `ShaderCache`、`ShaderCacheRegister`、`ShaderCacheWorker`、`camcheck`、`WujiCamera`、`unixnu-absentd`、`unixnu-session-restorer` | 有候选源码或图标素材，但缺少原始构建回执与对应 macOS SDK / 签名环境，未做重编复核 |

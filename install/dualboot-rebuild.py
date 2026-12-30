@@ -264,7 +264,7 @@ def blank_kernel(ns, rel):
     pre, out = rel.get('prelink') or {}, ns.work / 'out'
     if pre.get('prelinked_sha256'): return pre['prelinked_sha256']
     parts = [ns.release / pre.get('kernel_base', 'kernel/kernel-base.macho'), ns.work / 'ipsw/kernelcache.macho',
-             *(ns.release / n for n in pre.get('components', ['kernel/WujiBluetooth.a', 'kernel/WujiVideo.a', 'kernel/WujiWifi.a']))]
+             *(ns.release / n for n in pre.get('components', ['kernel/WujiBluetooth.a', 'kernel/WujiSleep.a', 'kernel/WujiVideo.a', 'kernel/WujiWifi.a']))]
     note = sha256(json.dumps([*map(sha256, parts), pre.get('roots', []), pre.get('early_security_init', '')]).encode())
     return sha256(out / 'prelinked.macho') if (out / '.prelink.sig').read_text().strip() == note else None
 

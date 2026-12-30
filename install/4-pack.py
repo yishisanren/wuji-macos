@@ -135,7 +135,7 @@ def main():
     pre = rel.get('prelink') or {}
     prelinked, kc = out_dir / 'prelinked.macho', ipsw_dir / 'kernelcache.macho'
     kbase = ns.release / pre.get('kernel_base', 'kernel/kernel-base.macho')
-    comps = [ns.release / c for c in pre.get('components', ['kernel/WujiBluetooth.a', 'kernel/WujiVideo.a', 'kernel/WujiWifi.a'])]
+    comps = [ns.release / c for c in pre.get('components', ['kernel/WujiBluetooth.a', 'kernel/WujiSleep.a', 'kernel/WujiVideo.a', 'kernel/WujiWifi.a'])]
     for p in (kbase, *comps, ns.release / 'kernel/root-policies.bin', ns.release / 'kernel/hardware.dtb',
               ns.release / 'kernel/bootshim.bin', ns.release / 'uefi/SILICIUM_UEFI.fd', ns.release / 'config/board-macos.toml',
               ns.release / 'programs/bootshim/apfs_boot_util',ns.release / 'programs/bluetoothd.diff'):

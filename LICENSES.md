@@ -20,6 +20,16 @@
 
 `media/` 里的收款码不在许可范围内，请不要用在别处。`rotate.webp` 里打开的网页和照片来自 [NASA](https://www.nasa.gov/image-of-the-day/)，和 NASA 没有合作关系。
 
+## Adreno 840 显卡驱动和睡眠组件
+
+| 组件 | 来源 | 许可 |
+|---|---|---|
+| `NativeAdrenoMetal.bundle` 和 `TurnipMetal.bundle` | [yzddmr6/TurnipMetal v1.1.0](https://github.com/yzddmr6/TurnipMetal/tree/39d81f482b9b9487c342f113470ca6cd59a47a90)，适配补丁在 `framework/patches/TurnipMetal` | 原始代码采用 [BSD-2-Clause-Patent](licenses/TurnipMetal.txt)，NativeAdreno 接口和沿用的插件信息文件采用 [MIT](licenses/NativeAdreno.txt) |
+| 图形后端和着色器编译器中的 Mesa 代码 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa/-/tree/410402205e4a54f6b596f30afbfa48903b2a574b)，补丁见 TurnipMetal 的 `mesa/series` | [MIT](licenses/Mesa.txt) |
+| `libAdrenoCompiler.dylib` 中静态链接的位码读取器 | [LLVM 21.1.8](https://github.com/llvm/llvm-project/tree/llvmorg-21.1.8) | [Apache-2.0 WITH LLVM-exception](licenses/LLVM.txt) |
+| `libvulkan_freedreno.dylib` | 兼容旧路径的占位库，源码在 `framework/libvulkan_freedreno_stub.c`，不含旧版 Vulkan 驱动 | [BSD-2-Clause-Patent](LICENSE) |
+| `kernel/WujiSleep.a` | [yishisanren/wuji](https://github.com/yishisanren/wuji) 的 `components/sleep/` 和 `package/WujiDeep*` | [BSD-2-Clause-Patent](LICENSE) |
+
 ## 驱动仓库里的
 
 [yishisanren/wuji](https://github.com/yishisanren/wuji) 从 [ixame/wuji](https://github.com/ixame/wuji) 复刻而来，保留上游提交历史与原有版权/许可声明，在其基础上继续开发。

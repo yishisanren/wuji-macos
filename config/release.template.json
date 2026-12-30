@@ -11,7 +11,10 @@
       "wuji-rates=111",
       "wuji-touch-scan=3",
       "wuji-haptic=1",
-      "awdl=1",
+      "awdl=0",
+      "wuji-sleep=2",
+      "armcpu-edge=1",
+      "wuji-deep=1",
       "debug=0x14e",
       "kt_fixed_zones=120",
       "-no_slto_panic",
@@ -124,12 +127,13 @@
   "prelink": {
     "components": [
       "kernel/WujiBluetooth.a",
+      "kernel/WujiSleep.a",
       "kernel/WujiVideo.a",
       "kernel/WujiWifi.a"
     ],
     "early_security_init": "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4",
     "kernel_base": "kernel/kernel-base.macho",
-    "prelinked_sha256": "336bddfa394a6190202bd961729064537c99a8bad0239f7d0e8116e9fbd800cc",
+    "prelinked_sha256": "aa3d015bfbcdb7460f3056c3d5bef5962e07f1ef3b0851883948f9d0c75712b6",
     "roots": [
       "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
       "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless",
